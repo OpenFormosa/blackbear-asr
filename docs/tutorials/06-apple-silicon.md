@@ -52,8 +52,18 @@ asr = BlackBearASR.from_pretrained("OpenFormosa/blackbear-asr", decoder="mlx", m
 
 ## 4. 實測
 
-在 Mac Studio（M5 Max，128 GB）上，用 macOS 內建的臺灣中文語音（`say`）合成 10 句、每句約 4.6 秒的國語，
-以 `scripts/bench_mlx.py` 量測（每句中位數）：
+用 macOS 內建的臺灣中文語音（`say`）合成 10 句、每句約 4.6 秒的國語，以 `scripts/bench_mlx.py` 量測（每句中位數）。
+
+**Mac mini（M4，16 GB）：**
+
+| 解碼器 | 編碼器 | 解碼 | 與 PyTorch 輸出相同 |
+|---|---:|---:|---:|
+| PyTorch fp32（MPS） | 100 ms | 971 ms | 參考 |
+| MLX bfloat16 | 65 ms | 492 ms | 10／10 |
+| MLX bfloat16＋int8（預設） | 51 ms | 361 ms | 10／10 |
+| MLX bfloat16＋int4 | 49 ms | 383 ms | 8／10 |
+
+**Mac Studio（M5 Max，128 GB）：**
 
 | 解碼器 | 編碼器 | 解碼 | 與 PyTorch 輸出相同 |
 |---|---:|---:|---:|
