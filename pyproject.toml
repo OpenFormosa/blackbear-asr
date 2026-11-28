@@ -17,6 +17,7 @@ dependencies = ["torch==2.11.0", "transformers==5.14.1", "safetensors==0.8.0", "
 [project.optional-dependencies]
 finetune = ["jieba"]
 mic = ["sounddevice"]
+eval = ["cn2an"]
 
 [tool.setuptools.packages.find]
 where = ["src", "third_party/mamba_ssm_triton"]
