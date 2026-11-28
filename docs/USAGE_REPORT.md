@@ -108,10 +108,10 @@ BlackBear-ASR 是一個開源的語音辨識模型。它把臺灣國語和臺語
 
 ## 這些數字怎麼來的
 
-- **錯誤率**：中文逐字比對、英文以詞為單位；比對前雙方都統一轉成繁體、去掉標點、數字轉成中文。
+- **錯誤率**：中文逐字比對、英文以詞為單位；比對前雙方都統一轉成繁體、去掉標點、數字轉成中文。計分程式在 [`src/blackbear_ice/evaluation/scoring.py`](../src/blackbear_ice/evaluation/scoring.py)（`pip install -e ".[eval]"`）。
 - **公平比較**：所有系統用同一批錄音、同一套計分方式，各自使用官方預設的解碼設定。
 - **自建測試集**：國語與臺語測試集是我們自己整理的，錄音沒有出現在訓練資料中。它們的標準答案經過其他辨識器交叉核對，所以對參與核對的系統（Qwen3-ASR、Breeze-ASR）較有利。
-- **公開測試集**：Common Voice 22 zh-TW、FormosaSpeech、ML2021 是公開資料，任何人都可以重現。
+- **公開測試集**：Common Voice 22 zh-TW、FormosaSpeech、ML2021 是公開資料，任何人都可以重現。Common Voice 22 zh-TW 用的是 test 分割，依 `select_clips()` 的固定規則挑出 1,000 句（1.04 小時）。
 - 模型版本：R12（最後 4 個 checkpoint 的平均）。所有內部比較都只跑一次，沒有多個隨機種子的平均。
 
 ## 致謝
