@@ -1,0 +1,37 @@
+#!/usr/bin/env python3
+"""Command line transcription with BlackBear-ASR.
+
+    python scripts/transcribe.py audio.wav                                   # Taiwanese Mandarin
+    python scripts/transcribe.py --language nan drama.wav                    # Taiwanese Hokkien -> Mandarin-character subtitles
+    python scripts/transcribe.py --hotwords 台積電,黃仁勳 news.wav            # words that may occur
+    python scripts/transcribe.py --no-punct --json a.wav b.wav               # several files, one JSON line each
+    python scripts/transcribe.py --ask "這段音訊有沒有提到「老師」？" class.wav
+    python scripts/transcribe.py --stream lecture.wav                        # live captions replayed from a file
+"""
+import argparse, json, sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'src'))
+from blackbear_ice.api import BlackBearASR, LANGUAGE_TASK   # noqa: E402
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('audio', nargs='+'); ap.add_argument('--model', default='OpenFormosa/blackbear-asr', help='release folder or Hugging Face repo id')
+    ap.add_argument('--language', default='zh', choices=sorted(LANGUAGE_TASK)); ap.add_argument('--hotwords', help='comma separated')
+    ap.add_argument('--draft', help='a draft transcript to correct (one file only)'); ap.add_argument('--no-punct', action='store_true')
+    ap.add_argument('--json', action='store_true', help='print one JSON object per file'); ap.add_argument('--ask', help='a question about the recording')
+    ap.add_argument('--stream', action='store_true'); ap.add_argument('--device')
+    a = ap.parse_args()
+    asr = BlackBearASR.from_pretrained(a.model, device=a.device)
+    for path in a.audio:
+        if a.stream:
+            for ev in asr.stream(path, language=a.language):
+                print(('[final] ' + ev['final']) if ev['final'] is not None else f"[committed] {ev['committed']} | [partial] {ev['partial']}", flush=True)
+            continue
+        if a.ask: text = asr.ask(path, a.ask)
+        else: text = asr.transcribe(path, language=a.language, hotwords=a.hotwords.split(',') if a.hotwords else None, draft=a.draft, punctuation=not a.no_punct)
+        print(json.dumps({'audio': path, 'text': text}, ensure_ascii=False) if a.json or len(a.audio) > 1 else text, flush=True)
+
+
+if __name__ == '__main__': main()

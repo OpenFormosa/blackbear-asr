@@ -1,0 +1,181 @@
+"""BlackBear-ASR: public inference API.
+
+    from blackbear_ice.api import BlackBearASR
+    asr = BlackBearASR.from_pretrained("OpenFormosa/blackbear-asr")      # or a local folder made by scripts/export_release.py
+    asr.transcribe("audio.wav")                                          # Taiwanese Mandarin, with punctuation
+    asr.transcribe("audio.wav", language="nan")                          # Taiwanese Hokkien -> Mandarin-character subtitles
+    asr.transcribe("audio.wav", hotwords=["台積電", "黃仁勳"])            # words that may occur
+    asr.transcribe("audio.wav", draft="另一個辨識器的輸出")                # correct a draft against the audio
+    asr.ask("audio.wav", "這段音訊有沒有提到「老師」？")                    # free question about the recording
+    for event in asr.stream("audio.wav"): print(event)                   # live captions, one event per 640 ms chunk
+
+The release folder holds:
+    blackbear_asr.json          what this file needs to rebuild the model (no training metadata)
+    encoder_config.yaml         acoustic encoder (ICEConfig)
+    acoustic.safetensors        encoder, conditioner, bridge and CTC heads
+    aux.safetensors             auxiliary heads (prosody / speaker); not needed for text output, kept so that fine-tuning can resume them
+    acoustic_tokenizer.json     CTC vocabulary of the acoustic heads (fine-tuning and diagnostics only)
+    barbet/                     the fine-tuned Barbet language model: code, config, tokenizer, model.safetensors
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Iterable, Iterator
+
+import numpy as np
+import torch
+
+# Instruction texts the model was trained with (src/blackbear_ice/training/tasks.py, first phrasing of each family).
+LANGUAGE_TASK = {'zh': 'asr_zh', 'nan': 'asr_nan', 'auto': 'asr_auto', 'en': 'asr_en', 'ja': 'asr_ja', 'hak': 'asr_hak'}
+TRANSCRIBE = {'asr_zh': '請將這段語音逐字轉寫成文字。', 'asr_nan': '請將這段臺語語音寫成文字。', 'asr_auto': '請將這段音訊中的語音或歌詞寫成文字。',
+              'asr_en': '請將這段英語語音逐字轉寫成文字。', 'asr_ja': '請將這段日語語音逐字轉寫成文字。', 'asr_hak': '請將這段客語語音寫成文字。'}
+NO_PUNCT = '不要加標點符號。'
+JSON_OUT = '請以 JSON 格式輸出，欄位名稱為 transcript。'
+HOTWORDS = '可能出現的詞：{}。'
+CORRECT = '請依據音訊校正這份草稿：{}'
+STREAM = '（即時字幕）請寫出到目前為止聽到的內容。'
+NO_SPEECH = '（沒有語音）'
+SAMPLE_RATE = 16000          # what the model is fed; other rates are resampled first
+CHUNK_SECONDS = 0.64         # the encoder works in 640 ms chunks without look-ahead
+
+
+def load_audio(audio, sample_rate: int | None = None) -> np.ndarray:
+    """path / int16 or float array -> int16 mono at 16 kHz"""
+    if isinstance(audio, (str, Path)):
+        import soundfile as sf
+        audio, sample_rate = sf.read(str(audio), dtype='float32', always_2d=True)
+        audio = audio.mean(1)
+    else:
+        if sample_rate is None: raise ValueError('sample_rate is required when audio is an array')
+        audio = np.asarray(audio)
+        if audio.ndim == 2: audio = audio.mean(1) if audio.shape[1] <= 8 else audio.mean(0)
+        audio = audio.astype(np.float32) / 32768. if audio.dtype == np.int16 else audio.astype(np.float32)
+    if sample_rate != SAMPLE_RATE:
+        from math import gcd
+        from scipy.signal import resample_poly
+        g = gcd(int(sample_rate), SAMPLE_RATE); audio = resample_poly(audio, SAMPLE_RATE // g, int(sample_rate) // g).astype(np.float32)
+    return (np.clip(audio, -1., 1.) * 32767.).astype(np.int16)
+
+
+def _mostly_latin(text: str) -> bool:
+    """True when a partial has letters but not a single Han character (a code-switched sentence always keeps some)"""
+    return any(c.isalpha() for c in text) and not any('\u3400' <= c <= '\u9fff' or '\uf900' <= c <= '\ufaff' for c in text)
+
+
+def _common_prefix(a: str, b: str) -> str:
+    n = 0
+    while n < min(len(a), len(b)) and a[n] == b[n]: n += 1
+    return a[:n]
+
+
+class BlackBearASR:
+    """Greedy decoding through the fine-tuned Barbet, with the repetition guard used for every reported number."""
+
+    def __init__(self, core, device):
+        self.core = core; self.device = torch.device(device)
+
+    # ------------------------------------------------------------------ loading
+    @classmethod
+    def from_pretrained(cls, path_or_repo: str, device: str | None = None, revision: str | None = None, token: str | None = None) -> 'BlackBearASR':
+        """token: Hugging Face token for the gated repo (default: HF_TOKEN / the cached login)"""
+        from safetensors.torch import load_file
+        from .checkpoint_loader import load_barbet
+        from .config import ICEConfig
+        from .model import BlackBearICE
+        from .training.twtrain import Core
+        path = Path(path_or_repo)
+        if not path.exists():
+            from huggingface_hub import snapshot_download
+            path = Path(snapshot_download(str(path_or_repo), revision=revision, token=token))
+        meta = json.loads((path / 'blackbear_asr.json').read_text(encoding='utf-8'))
+        device = device or ('cuda' if torch.cuda.is_available() else 'cpu')
+        cfg = ICEConfig.load(path / 'encoder_config.yaml')
+        lm, tok = load_barbet(path / 'barbet')
+        ice = BlackBearICE(cfg, lm, tok)
+        ice.load_acoustic_state_dict(load_file(str(path / 'acoustic.safetensors')))
+        core = Core(ice, 's3', meta['loss'], lm='full', lm_checkpoint=False)
+        aux = path / 'aux.safetensors'
+        if aux.exists(): core.aux.load_state_dict(load_file(str(aux)))
+        lm.lm_head.weight = lm.model.embed_tokens.weight          # tied output head (stored once)
+        core.requires_grad_(False); lm.requires_grad_(False)
+        core.to(device).eval(); lm.to(device).eval()
+        return cls(core, device)
+
+    # ------------------------------------------------------------------ building blocks
+    @torch.no_grad()
+    def _audio_embeddings(self, wave: np.ndarray, task: str):
+        """int16 16 kHz -> the 12.5 Hz audio embeddings that Barbet reads (one per 80 ms)"""
+        core = self.core; w = torch.from_numpy(wave)[None]
+        with torch.autocast(device_type=self.device.type, dtype=torch.bfloat16, enabled=self.device.type == 'cuda'):
+            out = core.encode(w, torch.tensor([w.shape[1]]), SAMPLE_RATE, [task])
+            return core.bridge.layers(out['h12'][:, :int(out['n12'][0])]) * core.bridge.scale
+
+    @torch.no_grad()
+    def _decode(self, audio, instruction: str, max_new_tokens: int = 448, loop_guard: bool = True) -> str:
+        from .training.twtrain import loops
+        core = self.core; lm, tok = core.ice.barbet, core.ice.tokenizer; emb = lm.model.embed_tokens; dev = emb.weight.device
+        with torch.autocast(device_type=self.device.type, dtype=torch.bfloat16, enabled=self.device.type == 'cuda'):
+            pre = emb(torch.tensor([core.prefix(instruction)], device=dev)); suf = emb(torch.tensor([core.suffix], device=dev))
+            values = torch.cat([pre, audio.to(pre.dtype), suf], 1); cache = None; ids = []
+            for _ in range(max_new_tokens):
+                res = lm.model(inputs_embeds=values, past_key_values=cache, use_cache=True, return_dict=True)
+                logits = lm.lm_head(res.last_hidden_state[:, -1]).float(); logits[:, len(tok):] = -torch.inf
+                t = int(logits.argmax(-1)); cache = res.past_key_values
+                if t == tok.eos_token_id: break
+                ids.append(t); values = emb(torch.tensor([[t]], device=dev))
+                loop = loops(ids) if loop_guard else None
+                if loop: ids = ids[:len(ids) - loop[0] * (loop[1] - 1)]; break
+        return tok.decode(ids, skip_special_tokens=True).strip()
+
+    # ------------------------------------------------------------------ public API
+    def transcribe(self, audio, sample_rate: int | None = None, language: str = 'zh', hotwords: Iterable[str] | None = None,
+                   draft: str | None = None, punctuation: bool = True, json_output: bool = False, instruction: str | None = None,
+                   max_new_tokens: int = 448) -> str:
+        """language: zh (Taiwanese Mandarin), nan (Taiwanese Hokkien -> Mandarin-character subtitles), auto, hak, en, ja.
+        en / ja / hak are experimental (see the model card).  Returns '（沒有語音）' when the recording holds no speech."""
+        if language not in LANGUAGE_TASK: raise ValueError(f'language must be one of {sorted(LANGUAGE_TASK)}')
+        task = LANGUAGE_TASK[language]; wave = load_audio(audio, sample_rate)
+        if instruction is None:
+            if draft is not None:
+                task, instruction = 'correct', CORRECT.format(draft)
+            else:
+                instruction = TRANSCRIBE[task]
+                if not punctuation: instruction += NO_PUNCT
+                if json_output: instruction += JSON_OUT
+                words = [w.strip() for w in (hotwords or []) if w and w.strip()]
+                if words: instruction += HOTWORDS.format('、'.join(words))
+        return self._decode(self._audio_embeddings(wave, task), instruction, max_new_tokens)
+
+    def ask(self, audio, question: str, sample_rate: int | None = None, max_new_tokens: int = 256) -> str:
+        """A question about the recording, e.g. 這段音訊有沒有提到「老師」？ / 這段音訊是什麼語言？ / 說話者的音高大約多少？ /
+        這段音訊有幾位說話者？有沒有人同時說話？  Keyword questions use the encoder controls of the keyword task, the rest those of
+        the description tasks.  Free description (emotion, environment ...) is not verified: treat the answer as a hint."""
+        task = 'qa_speech' if ('有沒有提到' in question or '是否出現' in question) else 'describe'
+        return self._decode(self._audio_embeddings(load_audio(audio, sample_rate), task), question, max_new_tokens)
+
+    def stream(self, audio, sample_rate: int | None = None, language: str = 'zh', chunks: Iterable[np.ndarray] | None = None) -> Iterator[dict]:
+        """Live captions.  Feed a whole recording (it is replayed chunk by chunk) or an iterator of int16 16 kHz chunks of any size.
+        After every 640 ms the model writes a partial transcript; text that two consecutive partials agree on is committed and never
+        revised while audio keeps coming (local agreement).  When the input ends, the whole recording is transcribed once more and that
+        offline transcript is the final result; it can differ slightly from the committed text (punctuation, a corrected word).
+        Yields {'committed', 'partial', 'final'}; 'final' is set only on the last event.
+        Cost: every chunk re-encodes the audio so far, so this simple loop suits recordings up to a few minutes; the encoder is
+        chunk-causal, so the result equals a true incremental encoder."""
+        task = LANGUAGE_TASK[language]; step = int(CHUNK_SECONDS * SAMPLE_RATE)
+        if chunks is None:
+            wave = load_audio(audio, sample_rate); chunks = (wave[i:i + step] for i in range(0, len(wave), step))
+        buf = np.zeros(0, dtype=np.int16); done = 0; committed = prev = ''
+        for c in chunks:
+            buf = np.concatenate([buf, np.asarray(c, dtype=np.int16)])
+            while len(buf) - done >= step:
+                done += step
+                part = self._decode(self._audio_embeddings(buf[:done], task), STREAM, 160)
+                if language in ('zh', 'nan', 'hak') and _mostly_latin(part): part = ''   # early partials of very short input can drift into English
+                agree = _common_prefix(prev, part)
+                if len(agree) > len(committed) and agree.startswith(committed): committed = agree
+                prev = part
+                yield {'committed': committed, 'partial': part, 'final': None}
+        full = self._decode(self._audio_embeddings(buf, task), TRANSCRIBE[task]) if len(buf) else NO_SPEECH
+        final = full    # splicing committed + offline duplicated text whenever they disagreed on punctuation or a word
+        yield {'committed': final, 'partial': '', 'final': final}

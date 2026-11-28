@@ -1,0 +1,28 @@
+model_dim: 640
+attention_heads: 10
+ffn_hidden: 2560
+blocks_per_stage:
+- 4
+- 6
+- 8
+conditioner_dim: 384
+conditioner_heads: 6
+conditioner_layers: 4
+conditioner_ffn: 1536
+dropout: 0.1
+sample_rate: 24000
+n_mels: 128
+win_length: 600
+hop_length: 240
+chunk_ms: 640
+left_windows_ms:
+- 2560
+- 10240
+- 40960
+conditioning: query_gated
+max_instruction_tokens: 512
+acoustic_vocab_size: 8192
+event_classes: 32
+speaker_slots: 4
+lm_audio_rate: 12.5
+extra_lookahead_ms: 0

@@ -1,0 +1,12 @@
+BlackBear-ASR
+Copyright 2026 OpenFormosa Contributors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Third-party components
+- third_party/mamba_ssm_triton: Triton kernels of mamba-ssm 2.3.2.post1 (Tri Dao, Albert Gu), Apache License 2.0, unmodified.
+- The language model is a fine-tuned Barbet 1B; its code (modeling_barbet.py, configuration_barbet.py)
+  is from github.com/OpenFormosa/Barbet, Apache License 2.0.
+
+Acknowledgements
+We thank Taipei-1, NTU Speech Lab (臺大語音實驗室) and NTU SPML Lab for their support.
