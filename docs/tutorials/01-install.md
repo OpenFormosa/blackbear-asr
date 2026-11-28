@@ -6,7 +6,7 @@
 
 | 項目 | 建議 | 最低 |
 |---|---|---|
-| 作業系統 | Linux | macOS／Windows（WSL2）也可以，但只能用 CPU，速度很慢 |
+| 作業系統 | Linux | macOS／Windows（WSL2）也可以；Apple Silicon Mac 可用 MLX 加速（見[第 6 步](06-apple-silicon.md)），其他情況只能用 CPU，速度很慢 |
 | Python | 3.12 | 3.12 |
 | GPU | NVIDIA，16 GB 以上記憶體 | 沒有 GPU 也能跑，一段 10 秒錄音可能要幾十秒 |
 | 硬碟 | 15 GB 可用空間 | 權重約 5.4 GB |

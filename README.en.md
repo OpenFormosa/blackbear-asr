@@ -118,6 +118,7 @@ All systems were scored on the same recordings with the same method. In-house te
 - [3. Controlling output with instructions](docs/tutorials/03-instructions.md)
 - [4. Live captions and batch processing](docs/tutorials/04-streaming.md)
 - [5. Fine-tuning on your own recordings](docs/tutorials/05-finetune.md)
+- [6. Faster inference on Apple Silicon Macs (MLX)](docs/tutorials/06-apple-silicon.md)
 - [Usage report for general readers](docs/USAGE_REPORT.md)
 
 The tutorials are in Traditional Chinese for now.
