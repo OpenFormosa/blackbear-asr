@@ -64,7 +64,7 @@ def main():
     a = ap.parse_args()
     from safetensors.torch import save_file
     from blackbear_ice.data.tokenizer import AcousticTokenizer
-    from blackbear_ice.training.twdata import ctc_text
+    from blackbear_ice.training.text import ctc_text
     from blackbear_ice.training.twtrain import lr_at
 
     torch.manual_seed(a.seed); rng = random.Random(a.seed)
