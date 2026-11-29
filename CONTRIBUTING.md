@@ -10,7 +10,7 @@ Thank you for helping build open AI for Taiwan's languages. Everyone who contrib
 2. Pick a [good first issue](https://github.com/issues?q=is%3Aopen+is%3Aissue+org%3AOpenFormosa+label%3A%22good+first+issue%22), or report one model error in text.
 3. Open a pull request. A reviewer will help you finish it.
 
-See [GOVERNANCE.md](https://github.com/OpenFormosa/openformosa.com/blob/main/GOVERNANCE.md) for roles, decisions, and credit.
+See the [governance page](https://openformosa.com/governance/) for roles, decisions, and credit.
 
 ## Project scope
 
