@@ -10,7 +10,9 @@
     for event in asr.stream("audio.wav"): print(event)                   # live captions, one event per 640 ms chunk
 
 The release folder holds:
-    blackbear_asr.json          what this file needs to rebuild the model (no training metadata)
+    config.json                 what this file needs to rebuild the model (no training metadata); the Hub counts
+                                downloads by this file, so it must stay at the top level
+    blackbear_asr.json          same content, kept for code released before config.json existed
     encoder_config.yaml         acoustic encoder (ICEConfig)
     acoustic.safetensors        encoder, conditioner, bridge and CTC heads
     aux.safetensors             auxiliary heads (prosody / speaker); not needed for text output, kept so that fine-tuning can resume them
@@ -94,7 +96,8 @@ class BlackBearASR:
         if not path.exists():
             from huggingface_hub import snapshot_download
             path = Path(snapshot_download(str(path_or_repo), revision=revision, token=token))
-        meta = json.loads((path / 'blackbear_asr.json').read_text(encoding='utf-8'))
+        meta_file = path / 'config.json' if (path / 'config.json').exists() else path / 'blackbear_asr.json'
+        meta = json.loads(meta_file.read_text(encoding='utf-8'))
         if device is None:
             device = 'cuda' if torch.cuda.is_available() else ('mps' if decoder == 'mlx' and torch.backends.mps.is_available() else 'cpu')
         cfg = ICEConfig.load(path / 'encoder_config.yaml')
