@@ -7,6 +7,7 @@
     python scripts/transcribe.py --no-punct --json a.wav b.wav               # several files, one JSON line each
     python scripts/transcribe.py --ask "這段音訊有沒有提到「老師」？" class.wav
     python scripts/transcribe.py --stream lecture.wav                        # live captions replayed from a file
+    python scripts/transcribe.py --decoder mlx audio.wav                     # Apple Silicon: Barbet decoder in MLX (pip install mlx)
 """
 import argparse, json, sys
 from pathlib import Path
@@ -22,8 +23,10 @@ def main():
     ap.add_argument('--draft', help='a draft transcript to correct (one file only)'); ap.add_argument('--no-punct', action='store_true')
     ap.add_argument('--json', action='store_true', help='print one JSON object per file'); ap.add_argument('--ask', help='a question about the recording')
     ap.add_argument('--stream', action='store_true'); ap.add_argument('--device')
+    ap.add_argument('--decoder', choices=['torch', 'mlx'], default='torch', help='mlx: run the Barbet decoder with MLX on Apple Silicon')
+    ap.add_argument('--mlx-quantize', type=int, choices=[0, 4, 8], default=8, help='bits for the MLX decoder linear layers (0 = no quantization)')
     a = ap.parse_args()
-    asr = BlackBearASR.from_pretrained(a.model, device=a.device)
+    asr = BlackBearASR.from_pretrained(a.model, device=a.device, decoder=a.decoder, mlx_quantize=a.mlx_quantize or None)
     for path in a.audio:
         if a.stream:
             for ev in asr.stream(path, language=a.language):

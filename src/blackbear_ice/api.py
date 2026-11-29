@@ -72,13 +72,19 @@ def _common_prefix(a: str, b: str) -> str:
 class BlackBearASR:
     """Greedy decoding through the fine-tuned Barbet, with the repetition guard used for every reported number."""
 
-    def __init__(self, core, device):
+    def __init__(self, core, device, mlx_lm=None):
         self.core = core; self.device = torch.device(device)
+        self.mlx_lm = mlx_lm      # BarbetMLX when decoding on Apple Silicon (decoder='mlx'), else None
 
     # ------------------------------------------------------------------ loading
     @classmethod
-    def from_pretrained(cls, path_or_repo: str, device: str | None = None, revision: str | None = None, token: str | None = None) -> 'BlackBearASR':
-        """token: Hugging Face token for the gated repo (default: HF_TOKEN / the cached login)"""
+    def from_pretrained(cls, path_or_repo: str, device: str | None = None, revision: str | None = None, token: str | None = None,
+                        decoder: str = 'torch', mlx_dtype: str = 'bfloat16', mlx_quantize: int | None = 8) -> 'BlackBearASR':
+        """token: Hugging Face token for the gated repo (default: HF_TOKEN / the cached login)
+        decoder: 'torch' (default) or 'mlx' - run the Barbet decoder with MLX on Apple Silicon (pip install mlx). The acoustic
+        encoder stays in PyTorch and defaults to the MPS GPU. mlx_dtype / mlx_quantize: weights and activations of the MLX
+        decoder; bfloat16 with 8-bit linear layers by default, mlx_quantize=None keeps them unquantized, 4 is faster but less exact."""
+        if decoder not in ('torch', 'mlx'): raise ValueError("decoder must be 'torch' or 'mlx'")
         from safetensors.torch import load_file
         from .checkpoint_loader import load_barbet
         from .config import ICEConfig
@@ -89,7 +95,8 @@ class BlackBearASR:
             from huggingface_hub import snapshot_download
             path = Path(snapshot_download(str(path_or_repo), revision=revision, token=token))
         meta = json.loads((path / 'blackbear_asr.json').read_text(encoding='utf-8'))
-        device = device or ('cuda' if torch.cuda.is_available() else 'cpu')
+        if device is None:
+            device = 'cuda' if torch.cuda.is_available() else ('mps' if decoder == 'mlx' and torch.backends.mps.is_available() else 'cpu')
         cfg = ICEConfig.load(path / 'encoder_config.yaml')
         lm, tok = load_barbet(path / 'barbet')
         ice = BlackBearICE(cfg, lm, tok)
@@ -99,8 +106,14 @@ class BlackBearASR:
         if aux.exists(): core.aux.load_state_dict(load_file(str(aux)))
         lm.lm_head.weight = lm.model.embed_tokens.weight          # tied output head (stored once)
         core.requires_grad_(False); lm.requires_grad_(False)
+        mlx_lm = None
+        if decoder == 'mlx':
+            from .mlx_barbet import BarbetMLX
+            mlx_lm = BarbetMLX.from_pretrained(str(path / 'barbet'), dtype=mlx_dtype, quantize=mlx_quantize)
+            # The encoder only needs Barbet's token embeddings (instruction conditioner); free the PyTorch decoder layers.
+            lm.model.layers = torch.nn.ModuleList()
         core.to(device).eval(); lm.to(device).eval()
-        return cls(core, device)
+        return cls(core, device, mlx_lm)
 
     # ------------------------------------------------------------------ building blocks
     @torch.no_grad()
@@ -114,6 +127,7 @@ class BlackBearASR:
     @torch.no_grad()
     def _decode(self, audio, instruction: str, max_new_tokens: int = 448, loop_guard: bool = True) -> str:
         from .training.twtrain import loops
+        if self.mlx_lm is not None: return self._decode_mlx(audio, instruction, max_new_tokens, loop_guard)
         core = self.core; lm, tok = core.ice.barbet, core.ice.tokenizer; emb = lm.model.embed_tokens; dev = emb.weight.device
         with torch.autocast(device_type=self.device.type, dtype=torch.bfloat16, enabled=self.device.type == 'cuda'):
             pre = emb(torch.tensor([core.prefix(instruction)], device=dev)); suf = emb(torch.tensor([core.suffix], device=dev))
@@ -126,6 +140,25 @@ class BlackBearASR:
                 ids.append(t); values = emb(torch.tensor([[t]], device=dev))
                 loop = loops(ids) if loop_guard else None
                 if loop: ids = ids[:len(ids) - loop[0] * (loop[1] - 1)]; break
+        return tok.decode(ids, skip_special_tokens=True).strip()
+
+    def _decode_mlx(self, audio, instruction: str, max_new_tokens: int, loop_guard: bool) -> str:
+        """Same greedy loop and repetition guard as _decode, with Barbet running in MLX."""
+        import mlx.core as mx
+        from .training.twtrain import loops
+        core = self.core; tok = core.ice.tokenizer; m = self.mlx_lm
+        pre = m.embed_tokens(mx.array([core.prefix(instruction)])); suf = m.embed_tokens(mx.array([core.suffix]))
+        a = mx.array(audio.detach().float().cpu().numpy()).astype(pre.dtype)
+        cache = m.make_cache(); n = len(tok)
+        hidden = m(mx.concatenate([pre, a, suf], axis=1), cache)[:, -1]
+        ids = []
+        for _ in range(max_new_tokens):
+            t = int(mx.argmax(m.logits(hidden)[:, :n], axis=-1).item())
+            if t == tok.eos_token_id: break
+            ids.append(t)
+            loop = loops(ids) if loop_guard else None
+            if loop: ids = ids[:len(ids) - loop[0] * (loop[1] - 1)]; break
+            hidden = m(m.embed_tokens(mx.array([[t]])), cache)[:, -1]
         return tok.decode(ids, skip_special_tokens=True).strip()
 
     # ------------------------------------------------------------------ public API
