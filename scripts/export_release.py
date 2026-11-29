@@ -81,7 +81,10 @@ def main():
     if 'spk' in aux_keys: loss['speaker'] = 0.05
     meta = {'name': 'BlackBear-ASR', 'format_version': 1, 'sample_rate': 16000, 'chunk_ms': 640, 'lm_dtype': a.lm_dtype, 'loss': loss}
     if not a.tokenizer or a.provisional: meta['provisional'] = True
-    (out / 'blackbear_asr.json').write_text(json.dumps(meta, ensure_ascii=False, indent=1) + '\n', encoding='utf-8')
+    # config.json at the top level is the file the Hugging Face Hub counts downloads by (hf.co/docs/hub/models-download-stats);
+    # blackbear_asr.json keeps the same content for code released before config.json existed
+    for name in ('config.json', 'blackbear_asr.json'):
+        (out / name).write_text(json.dumps(meta, ensure_ascii=False, indent=1) + '\n', encoding='utf-8')
     del ck
 
     # 5. safety net: no training-machine path or data-source name in the text files we wrote
