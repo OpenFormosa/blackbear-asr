@@ -119,7 +119,7 @@ asr.ask("class.wav", "這段音訊有沒有提到「老師」？")
 - [2. 轉寫國語與臺語](docs/tutorials/02-transcribe.md)
 - [3. 用指令控制輸出](docs/tutorials/03-instructions.md)
 - [4. 即時字幕與批次處理](docs/tutorials/04-streaming.md)
-- [5. 用自己的錄音微調](docs/tutorials/05-finetune.md)
+- [5. 用自己的錄音微調（準備資料、訓練、評測，附實測）](docs/tutorials/05-finetune.md)
 - [6. 在 Apple Silicon Mac 上加速（MLX）](docs/tutorials/06-apple-silicon.md)
 - [使用報告：給一般讀者的說明](docs/USAGE_REPORT.md)
 

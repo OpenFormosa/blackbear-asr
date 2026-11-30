@@ -97,7 +97,7 @@ def main():
     spk = list(by_spk); rng.shuffle(spk); dev = set()
     for s in spk:
         if len(dev) >= n_dev: break
-        if len(by_spk) > 1 and len(dev) + len(by_spk[s]) > 2 * n_dev: continue   # skip a speaker who alone would fill the dev set
+        if dev and len(dev) + len(by_spk[s]) > n_dev: continue   # whole speakers only, never more than n_dev clips
         dev.update(by_spk[s])
     out = Path(a.out); out.mkdir(parents=True, exist_ok=True); hours = Counter()
     with open(out / 'train.jsonl', 'w', encoding='utf-8') as ft, open(out / 'dev.jsonl', 'w', encoding='utf-8') as fd:

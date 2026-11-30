@@ -11,8 +11,11 @@ Relative audio paths are read relative to the manifest.
 
 Loss = AR cross-entropy of the answer through Barbet + 0.3 CTC + 0.1 anchor CTC on the acoustic encoder (twtrain.Core).
 What is trained (--train-part):
-    all      encoder, bridge, heads and every Barbet weight (as in the release training; needs about 60-80 GB for 30 s clips)
-    acoustic encoder, bridge and heads only; Barbet frozen (fits a 24 GB GPU, best for a new accent / microphone / noise)
+    all      encoder, bridge, heads and every Barbet weight (as in the release training; 27.6 GB peak on short clips)
+    acoustic encoder, bridge and heads only; Barbet frozen (14.8 GB peak, 11.0 GB with --max-batch-seconds 60; best for a new
+             accent / microphone / noise)
+Prepare the manifests with scripts/prepare_manifest.py and compare before / after with scripts/evaluate.py (docs/tutorials/05-finetune.md).
+The development set is scored before training and every --eval-every steps; the output folder is written only when the score improves.
 The output folder has the release layout, so BlackBearASR.from_pretrained(out) loads it.
 """
 import argparse, json, math, random, shutil, sys, time
