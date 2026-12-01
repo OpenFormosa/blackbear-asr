@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Withdraw one correction from the private dataset for good, and prove it is gone.
 
-    python deploy/demo/withdraw.py 5842-C55B            # only lists what would be deleted
-    python deploy/demo/withdraw.py 5842-C55B --yes      # deletes, then checks
+    python deploy/demo/withdraw.py 5842-C55B                        # only lists what would be deleted
+    python deploy/demo/withdraw.py 5842-C55B --yes                  # deletes, then checks
+    python deploy/demo/withdraw.py 5842-C55B --recheck 1b0a3d8b     # checks the old revision again later
 
 It uses the Hugging Face login of the computer it runs on, which needs write access to the dataset.
 
@@ -15,32 +16,53 @@ Deleting a file from a Hub repo is not enough: older commits still hold it. So t
 Step 2 is what makes old commit ids useless. It only works for LFS objects, which is why the dataset stores every
 record in LFS (feedback_store.py). A file kept as a regular git file is still served by its old commit id until the
 Hub's garbage collection runs; the script deletes it anyway and reports FAIL.
-It exits with 1 if any check fails.
+
+The Hub's download servers can keep a copy of a file that was downloaded recently for a while after the stored
+object is gone. So the script never downloads anything before it deletes, and when the only thing left is the old
+revision still handing out content, it reports WAIT (exit 3) and prints the --recheck command to run later.
+Exit codes: 0 PASS, 1 FAIL, 2 bad input, 3 WAIT. Reply to the visitor only after PASS.
 """
 from __future__ import annotations
 
 import argparse
 import re
 import sys
+from urllib.parse import urlsplit
 
-from huggingface_hub import HfApi, hf_hub_url
+from huggingface_hub import HfApi, get_hf_file_metadata, hf_hub_url
 from huggingface_hub.utils import build_hf_headers, get_session
 
 REPO = 'OpenFormosa/blackbear-asr-feedback'
 
 
-def fetch(api: HfApi, repo: str, path: str, revision: str) -> bytes | None:
-    """The file's content as the Hub hands it out at that revision, or None. Only the content counts: the Hub keeps
-    answering a HEAD request with the old size and hash after the content itself is gone. Nothing is written to disk."""
+def probe(api: HfApi, repo: str, path: str, revision: str) -> tuple[bytes | None, str]:
+    """Download the file as the Hub hands it out at that revision: (content or None, where it came from).
+
+    Only the content counts. The Hub keeps answering a HEAD request with the old size and hash after the content is
+    gone. Nothing is written to disk. Call this only after deleting: a download can leave a cached copy behind."""
     s = get_session()
     redirects = {'allow_redirects': True} if type(s).__module__.startswith('requests') else {'follow_redirects': True}
     r = s.get(hf_hub_url(repo, path, revision=revision, repo_type='dataset', endpoint=api.endpoint),
               headers=build_hf_headers(token=api.token), **redirects)
-    return r.content if r.status_code == 200 and r.content else None
+    via = f'{r.status_code} from {urlsplit(str(r.url)).hostname}'
+    for h in ('x-cache', 'age'):
+        if r.headers.get(h):
+            via += f', {h}: {r.headers[h]}'
+    return (r.content if r.status_code == 200 and r.content else None), via
 
 
-def served(api: HfApi, repo: str, path: str, revision: str) -> bool:
-    return fetch(api, repo, path, revision) is not None
+def fetch(api: HfApi, repo: str, path: str, revision: str) -> bytes | None:
+    return probe(api, repo, path, revision)[0]
+
+
+def check_old_revision(api: HfApi, repo: str, paths: list[str], before: str) -> list[str]:
+    still = []
+    for p in paths:
+        content, via = probe(api, repo, p, before)
+        print(f'  {p} at {before[:8]}: {"still served" if content else "not served"} ({via})')
+        if content:
+            still.append(p)
+    return still
 
 
 def main() -> int:
@@ -48,13 +70,24 @@ def main() -> int:
     ap.add_argument('code', help='the code the visitor sent, like 5842-C55B')
     ap.add_argument('--repo', default=REPO)
     ap.add_argument('--yes', action='store_true', help='really delete (default: only list)')
+    ap.add_argument('--recheck', metavar='REVISION', help='only check that the old revision a withdrawal printed no '
+                                                          'longer hands out the files')
     a = ap.parse_args()
     code = a.code.strip().upper()
     if not re.fullmatch(r'[0-9A-F]{4}-[0-9A-F]{4}', code):
         print(f'not a correction code: {a.code!r} (expected four hex digits, a dash, four hex digits)'); return 2
-
     api, kw = HfApi(), {'repo_type': 'dataset'}
-    paths = [p for p in api.list_repo_files(a.repo, **kw) if re.search(rf'/{re.escape(code)}\.(json|wav)$', p)]
+    mine = re.compile(rf'/{re.escape(code)}\.(json|wav)$')
+
+    if a.recheck:
+        paths = [p for p in api.list_repo_files(a.repo, revision=a.recheck, **kw) if mine.search(p)]
+        if not paths:
+            print(f'{code}: not in revision {a.recheck[:8]}, so there is nothing to check'); return 2
+        if check_old_revision(api, a.repo, paths, a.recheck):
+            print(f'WAIT: still served at {a.recheck[:8]}; check again later'); return 3
+        print(f'PASS: the old revision {a.recheck[:8]} serves none of {code}\'s files.'); return 0
+
+    paths = [p for p in api.list_repo_files(a.repo, **kw) if mine.search(p)]
     if not paths:
         print(f'{code}: nothing in {a.repo}'); return 1
     stored = [f for f in api.list_lfs_files(a.repo, **kw) if f.filename in paths]
@@ -66,10 +99,9 @@ def main() -> int:
         print('dry run: add --yes to delete'); return 0
 
     before = api.list_repo_commits(a.repo, **kw)[0].commit_id
-    for p in paths:                         # control: the check below must see the files before we delete them
-        if not served(api, a.repo, p, before):
-            print(f'cannot read {p} at {before[:8]} before deleting, so the check would prove nothing; nothing deleted')
-            return 1
+    print(f'old revision: {before}')
+    for p in paths:     # control: we can see the files at the old revision (metadata only, so no copy gets cached)
+        get_hf_file_metadata(hf_hub_url(a.repo, p, revision=before, **kw))
     api.delete_files(a.repo, delete_patterns=paths, commit_message=f'Withdraw {code}', **kw)
     if stored:
         api.permanently_delete_lfs_files(a.repo, stored, rewrite_history=True, **kw)
@@ -85,11 +117,14 @@ def main() -> int:
     oids = {f.file_oid for f in stored}
     if any(f.file_oid in oids for f in api.list_lfs_files(a.repo, **kw)):
         problems.append('a stored object is still listed')
-    for p in paths:
-        if served(api, a.repo, p, before):
-            problems.append(f'{p} still served at the old revision {before[:8]}')
+    still = check_old_revision(api, a.repo, paths, before)
     if problems:
         print('FAIL: ' + '; '.join(problems)); return 1
+    if still:
+        print(f'WAIT: deleted from storage and history, but the old revision still hands out {", ".join(still)}, '
+              f'probably from a download cache. Check again in 30 minutes:\n'
+              f'  python deploy/demo/withdraw.py {code} --recheck {before}')
+        return 3
     print(f'PASS: {code} withdrawn. {len(commits)} commit(s) left; the old revision {before[:8]} serves none of its files.')
     return 0
 
