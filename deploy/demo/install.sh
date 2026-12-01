@@ -63,9 +63,10 @@ PY
 elif [ -f "$APP/model/config.json" ]; then
   echo "HF_TOKEN is empty; keeping the weights already in $APP/model"
 else
-  MISSING+=("HF_TOKEN (weights not downloaded yet)")
+  MISSING+=("model weights: set HF_TOKEN, or copy them into $APP/model from a computer that can download them (see README)")
 fi
-[ -n "${BB_TURNSTILE_SECRET:-}" ] || MISSING+=("BB_TURNSTILE_SITEKEY / BB_TURNSTILE_SECRET (no bot check)")
+[ -d "$APP/model" ] && chown -R "$USER_NAME:$USER_NAME" "$APP/model"
+[ -n "${BB_TURNSTILE_SITEKEY:-}" ] || MISSING+=("BB_TURNSTILE_SITEKEY (no bot check; see README for pre-clearance)")
 
 say "services"
 MPS_LINES=""
@@ -124,17 +125,20 @@ systemctl enable -q blackbear-demo.service
 if [ -f "$APP/model/config.json" ]; then systemctl restart blackbear-demo.service; else echo "not starting the demo: no weights yet"; fi
 
 say "Cloudflare Tunnel"
-if [ -n "${CF_TUNNEL_TOKEN:-}" ]; then
+if [ -f /etc/cloudflared/config.yml ] && systemctl cat cloudflared.service >/dev/null 2>&1; then
+  systemctl restart cloudflared.service          # set up by tunnel.sh (browser login, no token)
+  echo "tunnel from /etc/cloudflared/config.yml"
+elif [ -n "${CF_TUNNEL_TOKEN:-}" ]; then
   if ! command -v cloudflared >/dev/null; then
     curl -fsSL -o /tmp/cloudflared.deb https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb
     dpkg -i /tmp/cloudflared.deb >/dev/null && rm -f /tmp/cloudflared.deb
   fi
-  if ! systemctl list-unit-files cloudflared.service >/dev/null 2>&1 || ! systemctl is-enabled -q cloudflared.service 2>/dev/null; then
+  if ! systemctl cat cloudflared.service >/dev/null 2>&1; then
     cloudflared service install "$CF_TUNNEL_TOKEN"
   fi
   systemctl restart cloudflared.service
 else
-  MISSING+=("CF_TUNNEL_TOKEN (the demo runs on 127.0.0.1:8000 only)")
+  MISSING+=("Cloudflare Tunnel: run 'sudo bash $APP/src/deploy/demo/tunnel.sh' (browser login, no token), or set CF_TUNNEL_TOKEN")
 fi
 
 if [ ${#MISSING[@]} -gt 0 ]; then

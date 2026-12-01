@@ -320,7 +320,9 @@ def client_ip(headers, fallback: str) -> str:
 
 async def verify_turnstile(token: str, ip: str) -> bool:
     if not S.turnstile_secret:
-        return True                     # local testing; production sets BB_TURNSTILE_SECRET
+        # No secret: local testing, or Turnstile pre-clearance, where Cloudflare's WAF already checked the
+        # clearance cookie before the request reached us (the server listens on 127.0.0.1 behind the tunnel only).
+        return True
     if not token:
         return False
     import httpx

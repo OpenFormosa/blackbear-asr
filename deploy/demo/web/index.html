@@ -3,7 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<!-- Empty = same origin (the page served by deploy/demo/server.py). The Hugging Face Space copy sets the tunnel URL. -->
+<!-- API base. Empty = same origin (the page served by deploy/demo/server.py). Another site can point it at the demo
+     only when Turnstile pre-clearance is off, because browsers do not send the clearance cookie across sites. -->
 <meta name="bb-api" content="">
 <title>BlackBear-ASR 線上試用</title>
 <meta name="description" content="用手機錄一段國語或臺語，BlackBear-ASR 幫你轉成中文字。開源語音辨識，OpenFormosa 社群出品。">
@@ -64,6 +65,7 @@ details summary{cursor:pointer;color:var(--prose);font-size:15px;padding:6px 0;l
 .actions button,.actions a{min-height:44px;padding:0 14px;border-radius:12px;border:1px solid var(--line);background:var(--paper);color:var(--ink);font:inherit;font-size:15px;cursor:pointer;display:inline-flex;align-items:center;text-decoration:none}
 .err{color:var(--red);font-size:15px;margin:8px 0 0;min-height:0}
 #ts{display:flex;justify-content:center;margin-top:8px}
+#tshint{text-align:center;margin:8px 0 0}
 footer{font-size:13px;color:var(--muted);margin-top:20px;line-height:1.7}
 footer a{color:var(--prose)}
 [hidden]{display:none!important}
@@ -125,6 +127,8 @@ footer a{color:var(--prose)}
     </details>
   </section>
 
+  <div id="tsbox"><p class="hint" id="tshint" hidden>請先完成這個驗證，確認你不是機器人。</p><div id="ts"></div></div>
+
   <section class="card status" id="status" aria-live="polite">
     <div class="row"><div class="spin" aria-hidden="true"></div><div><div class="big" id="stbig">送出中⋯</div><div class="hint" id="stsmall"></div></div></div>
     <div class="actions" style="margin-top:12px"><button type="button" id="cancel">取消排隊</button></div>
@@ -139,8 +143,6 @@ footer a{color:var(--prose)}
       <a id="report" href="https://github.com/OpenFormosa/blackbear-asr/issues/2" target="_blank" rel="noopener">回報聽錯的地方</a>
     </div>
   </section>
-
-  <div id="ts"></div>
 
   <footer>
     聲音只用在這一次辨識，不會被儲存。請不要上傳別人的私人對話。<br>
@@ -163,7 +165,8 @@ footer a{color:var(--prose)}
   const $ = id => document.getElementById(id);
   const RATE = 16000;
   let cfg = {maxSeconds: 60, turnstileSiteKey: '', gaId: ''};
-  let pcm = null, seconds = 0, rec = null, stream = null, chunks = [], t0 = 0, tick = null, job = null, ws = null, poll = null, tsId = null;
+  let pcm = null, seconds = 0, rec = null, stream = null, chunks = [], t0 = 0, tick = null, job = null, ws = null, poll = null, tsId = null, tsToken = '';
+  const tsWaiters = [];
   const state = {lang: 'auto', mode: 'transcribe'};
 
   // ------------------------------------------------ analytics (only when the server sets BB_GA_ID)
@@ -181,7 +184,16 @@ footer a{color:var(--prose)}
     $('maxs').textContent = Math.round(cfg.maxSeconds);
     loadGA(cfg.gaId);
     if (cfg.turnstileSiteKey) {
-      window.onTurnstileReady = () => { tsId = turnstile.render('#ts', {sitekey: cfg.turnstileSiteKey, appearance: 'interaction-only', action: 'asr_demo'}); };
+      // Pre-clearance: solving the widget also gives this browser a Cloudflare clearance cookie, so the WAF rule on
+      // POST /api/jobs lets it through. Bots that never solve it are stopped at Cloudflare and never reach the GPU.
+      window.onTurnstileReady = () => {
+        tsId = turnstile.render('#ts', {
+          sitekey: cfg.turnstileSiteKey, appearance: 'interaction-only', action: 'asr_demo', 'refresh-expired': 'auto',
+          callback: t => { tsToken = t; $('tshint').hidden = true; tsWaiters.splice(0).forEach(f => f(t)); },
+          'before-interactive-callback': () => { $('tshint').hidden = false; if (tsWaiters.length) $('tsbox').scrollIntoView({behavior: 'smooth', block: 'center'}); },
+          'expired-callback': () => { tsToken = ''; }, 'error-callback': () => { tsToken = ''; },
+        });
+      };
       const s = document.createElement('script'); s.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit&onload=onTurnstileReady'; s.async = true; document.head.appendChild(s);
     }
     refreshPill(); setInterval(refreshPill, 10000);
@@ -292,16 +304,34 @@ footer a{color:var(--prose)}
     fd.append('audio', new Blob([pcm.buffer], {type: 'application/octet-stream'}), 'audio.pcm');
     fd.append('mode', state.mode); fd.append('language', state.lang);
     fd.append('hotwords', $('hotwords').value); fd.append('question', $('question').value);
-    if (window.turnstile && tsId !== null) fd.append('turnstile', turnstile.getResponse(tsId) || '');
     track('demo_submit', {mode: state.mode, language: state.lang, audio_seconds: Math.round(seconds), has_hotwords: !!$('hotwords').value.trim()});
     let r;
-    try { r = await fetch(API + '/api/jobs', {method: 'POST', body: fd}); }
-    catch (e) { return fail('連不上伺服器，請檢查網路後再試。'); }
-    finally { if (window.turnstile && tsId !== null) turnstile.reset(tsId); }
+    try {
+      for (let attempt = 0; ; attempt++) {
+        fd.set('turnstile', await humanCheck(attempt ? 60000 : 20000));
+        $('stbig').textContent = '送出中⋯';
+        r = await fetch(API + '/api/jobs', {method: 'POST', body: fd});
+        // Cloudflare answers 403 + "cf-mitigated: challenge" when the clearance cookie is missing or expired: solve again, retry once.
+        if (r.status === 403 && r.headers.get('cf-mitigated') === 'challenge' && attempt === 0) { resetCheck(); continue; }
+        break;
+      }
+    } catch (e) { return fail('連不上伺服器，請檢查網路後再試。'); }
+    finally { resetCheck(); }
     const body = await r.json().catch(() => ({}));
+    if (r.status === 403 && r.headers.get('cf-mitigated') === 'challenge') { track('demo_rejected', {status_code: 403}); return fail('沒有通過機器人驗證。請完成畫面上的驗證，或重新整理頁面再試。'); }
     if (!r.ok) { track('demo_rejected', {status_code: r.status}); return fail(body.detail || '送出失敗，請再試一次。'); }
     job = body; render(job); follow(job.id);
   }
+  // Wait (up to ms) for the Turnstile widget to be solved; resolves '' when there is no widget or it times out.
+  function humanCheck(ms) {
+    if (!cfg.turnstileSiteKey) return Promise.resolve('');
+    if (tsToken) return Promise.resolve(tsToken);
+    $('stbig').textContent = '確認你不是機器人⋯';
+    if (!$('tshint').hidden) $('tsbox').scrollIntoView({behavior: 'smooth', block: 'center'});
+    return new Promise(ok => { tsWaiters.push(ok); setTimeout(() => ok(''), ms); });
+  }
+  // Tokens are single use, so ask for a fresh one after every submit (the widget solves again in the background).
+  function resetCheck() { tsToken = ''; if (window.turnstile && tsId !== null) turnstile.reset(tsId); }
   function follow(id) {
     try {
       ws = new WebSocket(WS + '/api/jobs/' + id + '/ws');
