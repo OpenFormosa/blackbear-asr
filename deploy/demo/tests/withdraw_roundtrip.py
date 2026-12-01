@@ -64,7 +64,7 @@ def run_withdraw(*args: str) -> tuple[int, str]:
     return r.returncode, r.stdout
 
 
-def withdraw(code: str, repo: str, wait_minutes: int) -> bool:
+def withdraw(code: str, repo: str, wait_minutes: int, paths: list[str]) -> bool:
     """True once withdraw.py says PASS, rechecking a WAIT every 5 minutes for up to wait_minutes."""
     rc, out = run_withdraw(code, '--yes', '--repo', repo)
     m = re.search(r'old revision: ([0-9a-f]{40})', out)
@@ -72,7 +72,7 @@ def withdraw(code: str, repo: str, wait_minutes: int) -> bool:
     while rc == 3 and m and time.time() - start < wait_minutes * 60:
         time.sleep(300)
         print(f'    recheck after {(time.time() - start) / 60:.0f} min:')
-        rc, out = run_withdraw(code, '--recheck', m.group(1), '--repo', repo)
+        rc, out = run_withdraw(code, '--recheck', m.group(1), '--repo', repo, *(x for p in paths for x in ('--path', p)))
     if rc == 3:
         print(f'    still reachable after {wait_minutes} min')
     return rc == 0
@@ -107,7 +107,7 @@ def main() -> int:
         if not_lfs or len(infos) != len(files_a + files_b):
             problems.append(f'not LFS objects: {not_lfs}')
         print(f'3. withdraw {code_a}')
-        if withdraw(code_a, a.repo, a.wait):
+        if withdraw(code_a, a.repo, a.wait, [p for p, _ in files_a]):
             uploaded.remove(code_a)
         else:
             problems.append(f'withdrawing {code_a} did not PASS')
@@ -122,7 +122,7 @@ def main() -> int:
     finally:
         for code in list(uploaded):
             print(f'5. withdraw {code}' if code == code_b else f'   clean up: withdraw {code}')
-            if withdraw(code, a.repo, a.wait):
+            if withdraw(code, a.repo, a.wait, [p for p, _ in (files_a if code == code_a else files_b)]):
                 uploaded.remove(code)
             else:
                 problems.append(f'withdrawing {code} did not PASS')

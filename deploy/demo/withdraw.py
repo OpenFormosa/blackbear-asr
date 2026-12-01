@@ -3,7 +3,8 @@
 
     python deploy/demo/withdraw.py 5842-C55B                        # only lists what would be deleted
     python deploy/demo/withdraw.py 5842-C55B --yes                  # deletes, then checks
-    python deploy/demo/withdraw.py 5842-C55B --recheck 1b0a3d8b     # checks the old revision again later
+    python deploy/demo/withdraw.py 5842-C55B --recheck 1b0a3d8b... --path data/2026-12/5842-C55B.json --path ...
+                                                                    # checks the old revision again later
 
 It uses the Hugging Face login of the computer it runs on, which needs write access to the dataset.
 
@@ -78,6 +79,9 @@ def main() -> int:
                     help='wait this long after deleting before the first download check (default 300)')
     ap.add_argument('--recheck', metavar='REVISION', help='only check that the old revision a withdrawal printed no '
                                                           'longer hands out the files')
+    ap.add_argument('--path', action='append', default=[], metavar='PATH',
+                    help='with --recheck: a file to check, as the WAIT message prints them. Needed once the Hub no '
+                         'longer lists the old revision, which it may still serve files for')
     a = ap.parse_args()
     code = a.code.strip().upper()
     if not re.fullmatch(r'[0-9A-F]{4}-[0-9A-F]{4}', code):
@@ -86,7 +90,13 @@ def main() -> int:
     mine = re.compile(rf'/{re.escape(code)}\.(json|wav)$')
 
     if a.recheck:
-        paths = [p for p in api.list_repo_files(a.repo, revision=a.recheck, **kw) if mine.search(p)]
+        paths = a.path
+        if not paths:
+            try:
+                paths = [p for p in api.list_repo_files(a.repo, revision=a.recheck, **kw) if mine.search(p)]
+            except Exception as e:      # the Hub dropped the old commit, yet its files can still be served
+                print(f'{code}: the Hub no longer lists revision {a.recheck[:8]} ({type(e).__name__}), but it may '
+                      f'still serve its files; pass them with --path, as the WAIT message printed them'); return 2
         if not paths:
             print(f'{code}: not in revision {a.recheck[:8]}, so there is nothing to check'); return 2
         if check_old_revision(api, a.repo, paths, a.recheck):
@@ -131,7 +141,7 @@ def main() -> int:
     if still:
         print(f'WAIT: deleted from storage and history, but the old revision still hands out {", ".join(still)}, '
               f'probably from a download cache. Check again in 30 minutes:\n'
-              f'  python deploy/demo/withdraw.py {code} --recheck {before}')
+              f'  python deploy/demo/withdraw.py {code} --recheck {before} ' + ' '.join(f'--path {p}' for p in paths))
         return 3
     print(f'PASS: {code} withdrawn. {len(commits)} commit(s) left; the old revision {before[:8]} serves none of its files.')
     return 0
