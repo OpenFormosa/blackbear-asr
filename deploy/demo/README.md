@@ -1,0 +1,131 @@
+# BlackBear-ASR 線上試用（自架 GPU 版）
+
+一張 GPU，讓很多人同時用手機試 BlackBear-ASR。人太多時自動排隊，並用 Cloudflare 擋掉攻擊與濫用。
+
+目前的 GPU 主機由 [造序科技](https://zaoseq.com/) 免費提供。
+
+## 架構
+
+```
+手機瀏覽器 ── HTTPS / WebSocket ──> Cloudflare（WAF、限流、Turnstile）
+                                       │  Cloudflare Tunnel（主機主動連出，不開任何 port）
+                                       ▼
+                         GPU 主機 127.0.0.1:8000  server.py
+                           ├─ 公平排隊（記憶體內，先到先服務）
+                           ├─ 每位訪客同時 1 件、每小時 30 件
+                           └─ 3 個模型行程共用一張 GPU（BB_WORKERS）
+```
+
+為什麼這樣設計：
+
+- **為什麼是多個模型行程，不是批次推論。** 模型一次解碼一句，單一請求用不滿 GPU。開 3 個行程，三個人可以同時被服務。每個行程峰值約 5.4 GB，24 GB 的卡放得下 3 個。
+- **為什麼在瀏覽器把聲音轉成 16 kHz。** 手機錄音格式很多（iPhone 是 m4a，Android 是 webm）。瀏覽器先解碼、降到 16 kHz 單聲道再上傳，60 秒只有 1.9 MB，伺服器也不用裝 ffmpeg。
+- **為什麼用 WebSocket 推排隊位置。** 使用者看得到「前面還有幾人」。伺服器每 20 秒送一次 ping，因為 Cloudflare 會切斷閒置約 100 秒的 WebSocket。連線斷了，網頁自動改成每 2 秒查一次。
+- **為什麼錄音不落地，也不用表單上傳。** 瀏覽器把設定和聲音包成一段原始資料送出（4 bytes 長度、JSON 設定、16 kHz PCM），伺服器邊讀邊檢查大小，全部放在記憶體，超過上限就立刻中斷。不用 multipart 表單，是因為 Starlette 會把超過 1 MB（約 33 秒）的上傳檔先寫進暫存檔。錄音交給模型行程後，伺服器這端的副本就丟掉；模型行程辨識完也不留。
+- **辨識結果和錄音分開處理。** 錄音用完即丟。辨識結果（和使用者輸入的問題）在記憶體多留 10 分鐘，讓人切到別的 App 回來還看得到，之後自動刪除。限流用的 IP 計數在記憶體留 1 小時。服務重啟時全部清空。
+- **為什麼機器人驗證交給 Cloudflare（Turnstile 預先通關）。** 瀏覽器通過 Turnstile 後會拿到 Cloudflare 的通關 cookie。防火牆規則只放行有 cookie 的送件，所以機器人在 Cloudflare 那一端就被擋下，碰不到 GPU。主機只開 127.0.0.1，外面只能經 Tunnel 進來，繞不過這條規則。主機上也不用放 Turnstile 的密鑰。
+- **為什麼試用頁只放在 openformosa.com 底下。** 通關 cookie 屬於 openformosa.com。Safari 等瀏覽器不會從別的網站送出這個 cookie，所以 Hugging Face Space 改成入口頁，連到 asr.openformosa.com；openformosa.com 的文章可以直接嵌入（同一個網站）。
+
+## 部署（換主機時照做一次即可）
+
+主機上的檔案不保證保留，所以整個部署都由腳本重建。整個過程不需要把任何金鑰複製貼上。
+
+1. 在主機建立設定檔。唯一要填的是 Turnstile 的 site key，它是公開的：
+
+   ```bash
+   sudo curl -fsSL -o /etc/blackbear-demo.env https://raw.githubusercontent.com/OpenFormosa/blackbear-asr/main/deploy/demo/demo.env.example
+   sudo chmod 600 /etc/blackbear-demo.env && sudo nano /etc/blackbear-demo.env
+   ```
+
+2. 安裝（可重複執行）：
+
+   ```bash
+   curl -fsSL https://raw.githubusercontent.com/OpenFormosa/blackbear-asr/main/deploy/demo/install.sh | sudo bash
+   ```
+
+   它會安裝 Python 3.12、PyTorch（CUDA 13），建立 `blackbear-demo` 服務，開機會自動啟動。最後會列出還缺什麼。
+
+   **主機是容器、沒有 systemd 時**（例如 PID 1 不是 init），腳本會自動改用 `start.sh`：用 `keep.sh` 在背景執行服務和 tunnel，程式結束 5 秒後自動重開，記錄在 `/opt/blackbear-demo/run/`。容器重新啟動之後怎麼辦，見下面的「容器重開之後」。
+
+3. 放模型權重，二選一：
+
+   - 在設定檔填 `HF_TOKEN`，重跑步驟 2。
+   - 或在一台已登入 Hugging Face 的電腦下載，再傳上去：
+
+     ```bash
+     hf download OpenFormosa/blackbear-asr --local-dir blackbear-asr
+     rsync -a -e "ssh -p <port>" blackbear-asr/ <user>@<host>:bb-model/
+     ssh -p <port> <user>@<host> 'sudo rsync -a --delete ~/bb-model/ /opt/blackbear-demo/model/ && rm -rf ~/bb-model'
+     ```
+
+     然後重跑步驟 2。
+
+4. 接上 Cloudflare Tunnel：
+
+   ```bash
+   sudo bash /opt/blackbear-demo/src/deploy/demo/tunnel.sh
+   ```
+
+   它會印出一個連結。用登入 Cloudflare 的瀏覽器打開，選 `openformosa.com`，按 Authorize。換主機時沿用同一條 tunnel，DNS 不用改。授權用的帳號憑證用完就刪掉，主機上只留這條 tunnel 自己的憑證。
+
+5. 檢查：`curl localhost:8000/api/status`、`journalctl -u blackbear-demo -f`，再用手機打開 https://asr.openformosa.com/ 。
+
+6. 確認錄音不落盤（需要 `strace`）。它會盯著服務的每個行程，跑完整上傳、排隊中取消、上傳到一半中斷三種情況，只要有任何行程打開檔案來寫，就會列出來並回報失敗：
+
+   ```bash
+   sudo apt-get install -y strace
+   sudo python3 /opt/blackbear-demo/src/deploy/demo/tests/no_disk_writes.py --pid "$(systemctl show -p MainPID --value blackbear-demo)"
+   # 沒有 systemd 的主機：
+   sudo python3 /opt/blackbear-demo/src/deploy/demo/tests/no_disk_writes.py --pid auto
+   ```
+
+   它也會確認 strace 真的有盯到伺服器（看得到連線進來），盯不到就直接判失敗，不會誤報通過。
+
+   GPU 在執行時編譯的 kernel 預設會快取成檔案（`~/.nv/ComputeCache`、`~/.cache/torch/kernels`）。這些檔案沒有聲音，但會讓這項檢查失敗，所以 `server.py` 一開始就設定 `CUDA_CACHE_DISABLE=1` 和 `USE_PYTORCH_KERNEL_CACHE=0`，編譯結果只留在記憶體。代價是每次重啟後第一批請求會慢一點。
+
+## 容器重開之後
+
+有 systemd 的主機不用管：服務開機就會啟動。
+
+沒有 systemd 的容器（例如造序的主機）裡，sshd 是平台從容器外面啟動的，沒有 entrypoint、rc.local、cron 這類可以掛開機腳本的地方。所以：
+
+- **重新叫起來**：`sudo bash /opt/blackbear-demo/src/deploy/demo/start.sh all ensure`。`ensure` 只啟動沒在跑的部分，已經在跑的不會被重啟，重複執行也安全。
+- **發現它掛了**：`.github/workflows/demo-uptime.yml` 每 15 分鐘檢查一次 `https://asr.openformosa.com/healthz`。連不上就開一個標籤為 `demo-down` 的 issue，恢復後自動關掉。
+- **自動重新啟動（選用）**：產生一把專用金鑰，公鑰放進 `deploy/demo/restart-key.pub`，私鑰存成 GitHub secret `DEMO_SSH_KEY`，再設定 repo 變數 `DEMO_SSH_TARGET`、`DEMO_SSH_PORT`、`DEMO_SSH_KNOWN_HOSTS`。`install.sh` 會把這把公鑰加進主機，並限制它只能執行上面那行 `start.sh all ensure`，不能開 shell，也不能轉送連線。之後上線檢查發現連不上時，會先自動重新叫起來。
+- **換了新主機**：檔案不會保留，照「部署」重跑一次。
+
+## Cloudflare 設定（只要做一次）
+
+| 項目 | 位置 | 設定 |
+| --- | --- | --- |
+| Tunnel | 由 `tunnel.sh` 建立 | `asr.openformosa.com` → `http://localhost:8000` |
+| Turnstile | Turnstile → Add widget | 網域 `asr.openformosa.com`，模式 Managed，**Pre-clearance 開啟，等級 Managed**。Site key 填進 `BB_TURNSTILE_SITEKEY`，Secret 不用填 |
+| 擋機器人 | Security → WAF → Custom rules | 條件 `(http.host eq "asr.openformosa.com" and http.request.uri.path eq "/api/jobs" and http.request.method eq "POST")`，動作 Managed Challenge。通過 Turnstile 的瀏覽器有通關 cookie，不會被擋 |
+| 限流 | Security → WAF → Rate limiting rules | 同上條件，同一 IP 10 秒超過 5 次就封鎖 10 秒 |
+| 被攻擊時 | Overview | 暫時開 Under Attack Mode |
+
+我們沒有開 Bot Fight Mode。它作用在整個網域，也會影響主站，而且無法對單一路徑例外。上面兩條規則只管 `/api/jobs`，已經擋得住送件的機器人。
+
+## 調整
+
+| 想要 | 改 `/etc/blackbear-demo.env` | 然後 |
+| --- | --- | --- |
+| 同時服務更多人 | `BB_WORKERS=4`（先看 `nvidia-smi` 的記憶體） | `sudo systemctl restart blackbear-demo` |
+| 讓多個行程真的同時用 GPU | `BB_MPS=1` | 重跑 `install.sh` |
+| 排隊上限、每人次數 | `BB_QUEUE_MAX`、`BB_IP_ACTIVE`、`BB_IP_PER_HOUR` | 重啟服務 |
+
+## 在沒有 GPU 的電腦上測試
+
+`BB_FAKE=1` 會用假模型取代真模型，排隊、限流與網頁都能測：
+
+```bash
+pip install fastapi "uvicorn[standard]" httpx websockets pytest numpy
+BB_FAKE=1 BB_WORKERS=2 python -m uvicorn server:app --app-dir deploy/demo --port 8765 &
+BB_DEMO_URL=http://127.0.0.1:8765 pytest deploy/demo/tests
+```
+
+打開 `http://127.0.0.1:8765/` 就是手機版試用頁。
+
+## Hugging Face Space
+
+`hf-space/` 是靜態入口頁：一顆「開始試用」按鈕和給電腦訪客掃的 QR code，都連到 `https://asr.openformosa.com/`。用 `hf-space/build.sh` 產生要上傳的檔案。

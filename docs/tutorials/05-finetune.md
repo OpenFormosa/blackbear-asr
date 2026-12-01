@@ -231,4 +231,8 @@ python scripts/transcribe.py --model runs/my-blackbear-asr silence.wav
 - **想用 LoRA 省記憶體**：LoRA 的程式在 `src/blackbear_ice/training/lora.py`，還沒接進微調腳本。歡迎一起完成，見 [issue #6](https://github.com/OpenFormosa/blackbear-asr/issues/6)。
 - **想分享微調好的模型**：模型以 Apache 2.0 授權，可以上傳到 Hugging Face。請在模型卡寫清楚用了什麼資料，並確認你有權分享。
 
+## 沒有合適的 GPU？
+
+只訓練聲學部分需要 16 GB 以上記憶體的 NVIDIA GPU，連語言模型一起訓練要 32 GB 以上。手邊沒有，或想把微調好的模型做成服務，可以找 [造序科技](https://zaoseq.com/) 合作。造序科技免費提供 BlackBear-ASR 線上試用的 GPU，也提供 GPU 算力與微調、部署的合作。合作方式與費用請直接洽詢造序科技。
+
 回到 [README](../../README.md)

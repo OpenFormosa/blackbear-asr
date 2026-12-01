@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="zh-Hant-TW">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BlackBear-ASR 線上試用</title>
+<meta name="description" content="用手機錄一段國語或臺語，BlackBear-ASR 幫你轉成中文字。">
+<style>
+:root{--paper:#f2eadc;--card:#fff9ed;--ink:#17120d;--prose:#42382f;--muted:#64584c;--line:#d9ccbb;--red:#c64332;--red-ink:#fff}
+@media (prefers-color-scheme:dark){:root{--paper:#11100e;--card:#1a1714;--ink:#f6efe3;--prose:#e5d8ca;--muted:#beb2a4;--line:#3a332c;--red:#ff8f79;--red-ink:#17120d}}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--paper);color:var(--ink);font:16px/1.6 "Noto Sans TC","PingFang TC","Microsoft JhengHei",system-ui,sans-serif}
+main{max-width:640px;margin:0 auto;padding:32px 16px 40px;text-align:center}
+h1{font-size:26px;line-height:1.3;margin:0 0 8px}
+p{color:var(--prose);margin:0 0 12px}
+.go{display:inline-flex;align-items:center;justify-content:center;min-height:56px;padding:0 28px;border-radius:14px;background:var(--red);color:var(--red-ink);font-weight:600;font-size:18px;text-decoration:none;margin:12px 0 20px}
+.scan{display:inline-flex;gap:20px;align-items:center;text-align:left;background:var(--card);border:1px solid var(--line);border-radius:16px;padding:16px;margin:8px 0 24px}
+.scan .qr{width:148px;height:148px;flex:none;border-radius:8px}
+.scan p{margin:0;font-size:15px}
+.scan b{display:block;color:var(--ink);font-size:16px;margin-bottom:4px}
+@media (max-width:480px){.scan{display:none}}
+ul{list-style:none;padding:0;margin:0 0 24px;color:var(--prose)}
+li{margin:4px 0}
+footer{font-size:13px;color:var(--muted);line-height:1.7}
+footer a{color:var(--prose)}
+</style>
+</head>
+<body>
+<main>
+  <h1>BlackBear-ASR 線上試用</h1>
+  <p>錄一段國語或臺語，它幫你轉成中文字。臺語直接出中文字，不是臺羅。</p>
+  <a class="go" href="https://asr.openformosa.com/?utm_source=hf_space&amp;utm_content=button" target="_blank" rel="noopener">開始試用</a>
+  <div class="scan"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 41 41" class="qr"><path fill="#fff" d="M0 0h41v41h-41z"/><path stroke="#17120d" d="M2 2.5h7m1 0h2m1 0h1m1 0h2m2 0h1m1 0h5m2 0h1m3 0h7m-37 1h1m5 0h1m1 0h2m4 0h1m2 0h3m1 0h1m1 0h2m3 0h1m1 0h1m5 0h1m-37 1h1m1 0h3m1 0h1m1 0h1m1 0h1m2 0h3m3 0h1m1 0h1m1 0h1m1 0h1m1 0h1m2 0h1m1 0h3m1 0h1m-37 1h1m1 0h3m1 0h1m3 0h3m1 0h4m3 0h1m1 0h3m2 0h1m1 0h1m1 0h3m1 0h1m-37 1h1m1 0h3m1 0h1m1 0h5m1 0h1m1 0h1m1 0h2m1 0h1m3 0h2m1 0h1m1 0h1m1 0h3m1 0h1m-37 1h1m5 0h1m2 0h3m1 0h3m4 0h1m1 0h5m3 0h1m5 0h1m-37 1h7m1 0h1m1 0h1m1 0h1m1 0h1m1 0h1m1 0h1m1 0h1m1 0h1m1 0h1m1 0h1m1 0h1m1 0h7m-28 1h2m2 0h6m3 0h2m1 0h2m1 0h1m-29 1h1m2 0h6m1 0h3m8 0h3m2 0h4m2 0h1m1 0h3m-37 1h1m2 0h1m3 0h2m1 0h1m5 0h3m2 0h1m2 0h1m2 0h1m3 0h2m1 0h2m-34 1h1m1 0h1m1 0h2m7 0h2m2 0h2m1 0h2m1 0h1m1 0h1m1 0h2m1 0h2m2 0h1m-36 1h3m1 0h1m4 0h1m1 0h3m1 0h2m1 0h2m2 0h2m5 0h2m1 0h4m-37 1h2m2 0h1m1 0h1m1 0h1m4 0h1m1 0h2m6 0h2m2 0h2m1 0h2m1 0h1m2 0h1m-35 1h1m1 0h2m1 0h1m1 0h2m1 0h1m1 0h3m2 0h1m1 0h1m1 0h7m2 0h2m1 0h1m-36 1h1m4 0h4m1 0h1m1 0h5m1 0h3m4 0h5m2 0h5m-35 1h2m5 0h3m1 0h1m2 0h1m4 0h2m1 0h1m1 0h1m1 0h4m1 0h3m-36 1h5m1 0h2m2 0h3m1 0h1m2 0h3m1 0h8m1 0h2m2 0h3m-36 1h1m1 0h2m2 0h1m5 0h2m2 0h1m3 0h3m1 0h3m2 0h2m2 0h1m-33 1h5m1 0h2m4 0h1m1 0h2m1 0h1m1 0h1m2 0h1m2 0h4m1 0h1m1 0h1m1 0h1m-35 1h1m2 0h1m4 0h2m1 0h1m1 0h2m2 0h2m1 0h2m1 0h1m1 0h3m2 0h2m2 0h1m-37 1h2m3 0h4m1 0h1m2 0h1m2 0h2m1 0h1m2 0h3m1 0h1m2 0h5m-33 1h3m5 0h3m2 0h2m1 0h1m1 0h1m2 0h2m1 0h1m1 0h1m1 0h1m2 0h1m1 0h2m-35 1h2m1 0h3m2 0h2m1 0h2m1 0h2m3 0h2m1 0h1m3 0h2m2 0h1m1 0h1m2 0h1m-37 1h1m3 0h2m1 0h1m2 0h2m6 0h1m1 0h1m3 0h1m1 0h2m3 0h4m-34 1h1m2 0h1m1 0h1m4 0h1m1 0h1m3 0h1m1 0h6m3 0h1m1 0h1m-31 1h2m3 0h1m1 0h3m2 0h1m1 0h1m3 0h2m1 0h2m1 0h2m1 0h2m3 0h1m-33 1h3m2 0h4m2 0h1m3 0h1m1 0h2m5 0h1m2 0h1m2 0h3m2 0h2m-37 1h1m2 0h1m1 0h1m3 0h1m1 0h2m3 0h1m1 0h2m4 0h1m1 0h2m3 0h5m-36 1h1m1 0h2m2 0h1m1 0h2m1 0h3m1 0h2m2 0h1m3 0h1m1 0h1m2 0h7m-27 1h1m1 0h1m1 0h2m1 0h7m6 0h1m3 0h1m1 0h1m1 0h1m-37 1h7m1 0h2m1 0h1m2 0h2m1 0h3m3 0h1m1 0h2m1 0h1m1 0h1m1 0h1m3 0h1m-37 1h1m5 0h1m1 0h1m1 0h1m5 0h1m2 0h1m1 0h1m1 0h1m1 0h1m1 0h2m3 0h1m-33 1h1m1 0h3m1 0h1m1 0h1m1 0h1m1 0h1m2 0h2m1 0h4m1 0h2m1 0h7m2 0h2m-37 1h1m1 0h3m1 0h1m1 0h1m1 0h2m1 0h2m5 0h3m1 0h2m4 0h1m2 0h3m-36 1h1m1 0h3m1 0h1m2 0h3m6 0h1m3 0h3m3 0h2m2 0h1m2 0h2m-37 1h1m5 0h1m2 0h2m1 0h1m2 0h1m1 0h1m6 0h1m1 0h1m2 0h2m1 0h1m1 0h3m-37 1h7m1 0h1m2 0h1m1 0h2m1 0h1m2 0h1m3 0h2m3 0h1m2 0h1m1 0h1m2 0h1"/></svg><p><b>用手機掃描</b>手機錄音最方便。<br>不用安裝，打開就能用。</p></div>
+  <ul>
+    <li>人多時會排隊，畫面會顯示前面還有幾人。</li>
+    <li>錄音只放在記憶體裡辨識，不會存成檔案。</li>
+    <li>辨識結果在記憶體多留 10 分鐘讓你回來看，之後自動刪除。</li>
+  </ul>
+  <footer>
+    試用網頁在 asr.openformosa.com，辨識在 <a href="https://zaoseq.com/" target="_blank" rel="noopener">造序科技</a> 免費提供的 GPU 上執行。<br>
+    模型：<a href="https://huggingface.co/OpenFormosa/blackbear-asr" target="_blank" rel="noopener">OpenFormosa/blackbear-asr</a> ·
+    程式：<a href="https://github.com/OpenFormosa/blackbear-asr" target="_blank" rel="noopener">GitHub</a> ·
+    <a href="https://openformosa.com/blog/2026/11/28/blackbear-asr/" target="_blank" rel="noopener">介紹文章</a>
+  </footer>
+</main>
+</body>
+</html>
