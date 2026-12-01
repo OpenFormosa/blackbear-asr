@@ -47,7 +47,7 @@ BlackBear-ASR 是聽得懂臺灣國語和臺語的開源語音辨識模型，可
 | --- | --- |
 | Python | 3.12 以上 |
 | 作業系統 | Linux、macOS |
-| 硬體 | NVIDIA GPU（建議），單段錄音約需 5.4 GB GPU 記憶體（bf16，批次 1 實測）；CPU 也能執行，但比較慢 |
+| 硬體 | NVIDIA GPU（建議）：轉寫只要 8 GB 以上的 GPU 記憶體，單段 30 秒內的錄音實測峰值約 5.4 GB（bf16，批次 1）。微調需要 16 GB 以上，見[微調教學](docs/tutorials/05-finetune.md)。CPU 也能執行，但比較慢 |
 | 磁碟 | 權重約 5.4 GB |
 
 詳細步驟、離線安裝與常見問題見[安裝教學](docs/tutorials/01-install.md)。

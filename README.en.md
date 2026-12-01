@@ -47,7 +47,7 @@ People in Taiwan often mix Mandarin, Taiwanese and English in one sentence. Mode
 | --- | --- |
 | Python | 3.12 or later |
 | OS | Linux, macOS |
-| Hardware | NVIDIA GPU recommended, about 5.4 GB GPU memory for one clip (bf16, batch 1, measured); CPU works but is slower |
+| Hardware | NVIDIA GPU recommended. Transcription needs 8 GB or more of GPU memory; one clip under 30 s peaked at about 5.4 GB (bf16, batch 1, measured). Fine-tuning needs 16 GB or more, see the [fine-tuning tutorial](docs/tutorials/05-finetune.en.md). CPU works but is slower |
 | Disk | About 5.4 GB of weights |
 
 See the [installation tutorial](docs/tutorials/01-install.md) (in Traditional Chinese) for details.
