@@ -3,8 +3,9 @@
 
 strace watches every process of the demo server while this script sends a 60-second recording in four ways:
 a normal upload, an upload that waits in line and is cancelled, an upload cut off halfway, and an oversized
-upload without a length header. If any server process opens a file for writing during that time, the file is
-listed and the script exits with 1.
+upload without a length header, and it opens a WebSocket for a job. If any server process opens a file for writing
+during that time, the file is listed and the script exits with 1. The server's own log (the file its stdout and stderr
+go to) is checked too: it must not get any of the visitor IP addresses the test sends, the way Cloudflare passes them.
 
 With --with-correction it also sends a correction with the recording attached and waits until the server has
 uploaded it to the Hugging Face dataset, so the upload path is checked too. On the real host this adds one record
@@ -23,6 +24,7 @@ Only the standard library is used, so it runs with the system Python.
 from __future__ import annotations
 
 import argparse
+import base64
 import http.client
 import json
 import math
@@ -42,6 +44,32 @@ WRITE_FLAGS = ('O_WRONLY', 'O_RDWR', 'O_CREAT', 'O_TMPFILE', 'O_TRUNC', 'O_APPEN
 IGNORE = ('/dev/', '/proc/', '/sys/', '/run/user/')
 
 
+TEST_IP = re.compile(rb'198\.51\.10\d\.\d+')     # every request of this test comes from 198.51.10x.y
+
+
+def server_logs(pids: list[int]) -> dict[str, int]:
+    """The regular files the server's stdout and stderr go to (keep.sh's log), with their size now.
+
+    The server opened them before the test started, so strace cannot see writes to them; their new content is read
+    after the test instead."""
+    logs = {}
+    for p in pids:
+        for fd in (1, 2):
+            try:
+                path = os.readlink(f'/proc/{p}/fd/{fd}')
+            except OSError:
+                continue
+            if path.startswith('/') and os.path.isfile(path):
+                logs[path] = os.path.getsize(path)
+    return logs
+
+
+def read_from(path: str, start: int) -> bytes:
+    with open(path, 'rb') as f:
+        f.seek(start)
+        return f.read()
+
+
 def pcm(seconds: float) -> bytes:
     n = int(seconds * 16000)
     return b''.join(struct.pack('<h', int(3000 * math.sin(i / 20))) for i in range(n))
@@ -54,7 +82,8 @@ def body(audio: bytes, **settings) -> bytes:
 
 def request(base: str, method: str, path: str, data: bytes | None = None, ip: str = '198.51.100.1') -> tuple[int, dict]:
     req = urllib.request.Request(base + path, data=data, method=method,
-                                 headers={'CF-Connecting-IP': ip, 'Content-Type': 'application/octet-stream'})
+                                 headers={'CF-Connecting-IP': ip, 'X-Forwarded-For': ip,   # as cloudflared sends them
+                                          'Content-Type': 'application/octet-stream'})
     try:
         with urllib.request.urlopen(req, timeout=60) as r:
             code, raw = r.status, r.read()
@@ -126,14 +155,16 @@ def scenarios(base: str, clip: bytes) -> None:
     data = body(clip)
     s = socket.create_connection((host, int(port)))
     s.sendall((f'POST /api/jobs HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/octet-stream\r\n'
-               f'CF-Connecting-IP: 198.51.103.{run}\r\nContent-Length: {len(data)}\r\n\r\n').encode())
+               f'CF-Connecting-IP: 198.51.103.{run}\r\nX-Forwarded-For: 198.51.103.{run}\r\n'
+               f'Content-Length: {len(data)}\r\n\r\n').encode())
     s.sendall(data[:len(data) // 2]); time.sleep(1); s.close()
     print('3. cut-off upload -> connection closed halfway')
 
     # 4. an oversized upload with no length header (chunked): the server must stop reading at its cap
     c = http.client.HTTPConnection(host, int(port), timeout=30)
     c.putrequest('POST', '/api/jobs'); c.putheader('Transfer-Encoding', 'chunked')
-    c.putheader('CF-Connecting-IP', f'198.51.104.{run}'); c.endheaders()
+    c.putheader('CF-Connecting-IP', f'198.51.104.{run}'); c.putheader('X-Forwarded-For', f'198.51.104.{run}')
+    c.endheaders()
     status = 'connection closed by server'
     try:
         for part in [body(clip)] + [b'\0' * 65536] * 40:
@@ -145,6 +176,15 @@ def scenarios(base: str, clip: bytes) -> None:
     print('4. oversized chunked upload ->', status)
     time.sleep(1)
     assert request(base, 'GET', '/healthz')[0] == 200
+
+    # a WebSocket for a job, as the page opens one (uvicorn would log the client's address when it is accepted)
+    code, j = request(base, 'POST', '/api/jobs', body(clip[:16000 * 2]), ip=f'198.51.106.{run}')
+    s = socket.create_connection((host, int(port)), timeout=30)
+    s.sendall((f'GET /api/jobs/{j["id"]}/ws HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n'
+               f'Sec-WebSocket-Key: {base64.b64encode(os.urandom(16)).decode()}\r\nSec-WebSocket-Version: 13\r\n'
+               f'CF-Connecting-IP: 198.51.106.{run}\r\nX-Forwarded-For: 198.51.106.{run}\r\n\r\n').encode())
+    print('   websocket       ->', s.recv(64).split(b'\r\n')[0].decode(errors='replace')); s.close()
+    wait_final(base, j['id'])
 
 
 def metric(base: str, name: str) -> float:
@@ -188,8 +228,10 @@ def main() -> int:
         a.url = 'http://127.0.0.1:8799'; a.with_correction = True
         here = os.path.dirname(os.path.abspath(__file__))
         hub = subprocess.Popen([sys.executable, os.path.join(here, 'mock_hub.py'), '8798'])
+        # uvicorn's default logging, into a file like keep.sh does, so the log check below covers server.py itself
+        server_log = tempfile.NamedTemporaryFile(prefix='bb-server-', suffix='.log')
         server = subprocess.Popen([sys.executable, '-m', 'uvicorn', 'server:app', '--app-dir', os.path.dirname(here),
-                                   '--host', '127.0.0.1', '--port', '8799', '--log-level', 'warning'],
+                                   '--host', '127.0.0.1', '--port', '8799'], stdout=server_log, stderr=subprocess.STDOUT,
                                   env={**os.environ, 'BB_FAKE': '1', 'BB_WORKERS': '1', 'BB_TRUST_CF': '1',
                                        'HF_ENDPOINT': 'http://127.0.0.1:8798', 'BB_FEEDBACK': '1', 'BB_FEEDBACK_REPO': 'OpenFormosa/test',
                                        'BB_FEEDBACK_TOKEN': 'x', 'BB_FEEDBACK_FLUSH': '2'})
@@ -208,6 +250,7 @@ def main() -> int:
             print(f'FAIL: expected one uvicorn server:app process, found {found}; pass --pid'); return 1
         a.pid = found[0]
     pids = descendants(int(a.pid))
+    logs = server_logs(pids)
     log = tempfile.NamedTemporaryFile(prefix='bb-strace-', suffix='.log', delete=False).name
     errf = tempfile.TemporaryFile()
     # accept4 is traced only as a positive control: it proves strace really watched the server during the test.
@@ -252,7 +295,12 @@ def main() -> int:
     if writes:
         print(f'\nFAIL: {len(writes)} file(s) opened for writing:'); print('\n'.join(writes[:20]))
         return 1
-    print('\nPASS: no server process opened a file for writing')
+    leaks = [path for path, start in logs.items() if TEST_IP.search(read_from(path, start))]
+    if leaks:
+        print(f'\nFAIL: the server wrote visitor IP addresses to its log: {", ".join(leaks)}')
+        return 1
+    print(f'\nPASS: no server process opened a file for writing, and its log ({", ".join(logs) or "not a file"}) '
+          f'got no visitor IP address')
     return 0
 
 

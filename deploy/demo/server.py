@@ -20,6 +20,13 @@ import sys
 sys.dont_write_bytecode = True                          # Python, a .pyc for any module imported later
 os.environ.setdefault('HF_HUB_DISABLE_TELEMETRY', '1')  # huggingface_hub, a cached agent registry in HF_HOME
 
+import logging
+
+# Visitor IP addresses stay in memory, for the rate limits only. uvicorn would write them to its log, which keep.sh
+# keeps on disk: the access log has one line per request, and its INFO lines name the client of every WebSocket.
+logging.getLogger('uvicorn.access').disabled = True
+logging.getLogger('uvicorn.error').setLevel(logging.WARNING)
+
 import asyncio
 import hashlib
 import io

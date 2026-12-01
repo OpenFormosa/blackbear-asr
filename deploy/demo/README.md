@@ -23,6 +23,7 @@
 - **為什麼用 WebSocket 推排隊位置。** 使用者看得到「前面還有幾人」。伺服器每 20 秒送一次 ping，因為 Cloudflare 會切斷閒置約 100 秒的 WebSocket。連線斷了，網頁自動改成每 2 秒查一次。
 - **為什麼錄音不落地，也不用表單上傳。** 瀏覽器把設定和聲音包成一段原始資料送出（4 bytes 長度、JSON 設定、16 kHz PCM），伺服器邊讀邊檢查大小，全部放在記憶體，超過上限就立刻中斷。不用 multipart 表單，是因為 Starlette 會把超過 1 MB（約 33 秒）的上傳檔先寫進暫存檔。錄音交給模型行程後，伺服器這端的副本就丟掉；模型行程辨識完也不留。
 - **辨識結果和錄音分開處理。** 錄音用完即丟。辨識結果（和使用者輸入的問題）在記憶體多留 10 分鐘，讓人切到別的 App 回來還看得到，之後自動刪除。限流用的 IP 計數在記憶體留 1 小時。服務重啟時全部清空。
+- **log 不寫 IP。** uvicorn 預設會把每個請求和每個 WebSocket 的來源 IP 寫進 log，而 keep.sh 把 log 存在磁碟上。`server.py` 關掉存取紀錄、只留警告以上的訊息，`start.sh` 也加了 `--no-access-log --no-proxy-headers --log-level warning`。`tests/no_disk_writes.py` 會檢查 log 沒收到測試送的 IP。
 - **為什麼機器人驗證交給 Cloudflare（Turnstile 預先通關）。** 瀏覽器通過 Turnstile 後會拿到 Cloudflare 的通關 cookie。防火牆規則只放行有 cookie 的送件，所以機器人在 Cloudflare 那一端就被擋下，碰不到 GPU。主機只開 127.0.0.1，外面只能經 Tunnel 進來，繞不過這條規則。主機上也不用放 Turnstile 的密鑰。
 - **為什麼試用頁只放在 openformosa.com 底下。** 通關 cookie 屬於 openformosa.com。Safari 等瀏覽器不會從別的網站送出這個 cookie，所以 Hugging Face Space 改成入口頁，連到 asr.openformosa.com；openformosa.com 的文章可以直接嵌入（同一個網站）。
 
