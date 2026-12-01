@@ -191,7 +191,7 @@ def main() -> int:
         server = subprocess.Popen([sys.executable, '-m', 'uvicorn', 'server:app', '--app-dir', os.path.dirname(here),
                                    '--host', '127.0.0.1', '--port', '8799', '--log-level', 'warning'],
                                   env={**os.environ, 'BB_FAKE': '1', 'BB_WORKERS': '1', 'BB_TRUST_CF': '1',
-                                       'HF_ENDPOINT': 'http://127.0.0.1:8798', 'BB_FEEDBACK_REPO': 'OpenFormosa/test',
+                                       'HF_ENDPOINT': 'http://127.0.0.1:8798', 'BB_FEEDBACK': '1', 'BB_FEEDBACK_REPO': 'OpenFormosa/test',
                                        'BB_FEEDBACK_TOKEN': 'x', 'BB_FEEDBACK_FLUSH': '2'})
         for _ in range(60):
             try:

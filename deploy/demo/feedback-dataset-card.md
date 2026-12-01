@@ -23,24 +23,22 @@ task_categories:
 | `time` | 送出時間（UTC，只到分鐘） |
 | `model` | 產生結果的模型 |
 | `language` | 使用者選的語言：`zh`（國語）、`nan`（臺語）、`auto`（不確定） |
-| `hotwords` | 使用者先給的專有名詞 |
-| `model_text` | 模型的辨識結果 |
-| `corrected_text` | 使用者改好的文字 |
+| `corrected_text` | 使用者改好、確認送出的文字 |
 | `audio` | 錄音檔名；沒附錄音時是 `null` |
 | `audio_seconds` | 錄音長度（秒） |
 | `consent` | 使用者勾選時看到的同意文字版本（日期）；沒附錄音時是 `null` |
 
-紀錄裡沒有 IP、帳號、裝置或任何能找到使用者的欄位。
+紀錄裡沒有 IP、帳號、裝置或任何能找到使用者的欄位。**不存模型原本的辨識結果，也不存專有名詞**：使用者在修正欄刪掉的電話號碼，仍會留在原本的結果裡，專有名詞也常是人名。所以只存使用者確認過的文字。要比較模型錯在哪，有錄音的紀錄可以用當時的模型重新辨識。
 
-## 同意文字（版本 2026-12-01）
+## 同意文字（版本 2026-12-01b）
 
 送出前，網頁上寫著：
 
-> 會送出：原本的辨識結果、你改好的文字、語言和專有名詞設定。不記錄 IP。請先刪掉電話、地址這類個資。
+> 只保存你改好的這段文字和語言設定，不保存原本的辨識結果和專有名詞，也不記錄 IP。送出前請刪掉電話、地址這類個資。
 >
 > ☐ 也附上這段錄音，讓模型學得更快
 >
-> 勾選代表這是你的聲音，或錄音裡說話的人都同意提供。錄音只用來訓練和評估 BlackBear-ASR，不會公開原始音檔。不勾選就只送文字。
+> 勾選代表這是你的聲音，或錄音裡說話的人都同意提供。錄音會原樣保存，裡面說到的內容（包括個資）也在內。錄音只用來訓練和評估 BlackBear-ASR，不會公開原始音檔。不勾選就只送文字。
 
 ## 使用規則
 
@@ -51,16 +49,10 @@ task_categories:
 
 ## 撤回
 
-使用者把回報代碼寄到 hello@openformosa.com。處理方式：
+使用者把回報代碼寄到 hello@openformosa.com。在有寫入權限的電腦上執行：
 
-```python
-from huggingface_hub import HfApi
-api = HfApi()
-repo = "OpenFormosa/blackbear-asr-feedback"
-for f in api.list_repo_files(repo, repo_type="dataset"):
-    if "/5842-C55B." in f:          # 換成使用者的代碼
-        api.delete_file(f, repo, repo_type="dataset", commit_message="Withdraw 5842-C55B")
-api.super_squash_history(repo, repo_type="dataset")   # 清掉 git 歷史，才算真的刪除
+```bash
+python deploy/demo/withdraw.py 5842-C55B --yes     # 程式在 OpenFormosa/blackbear-asr
 ```
 
-刪除後回信告知使用者。
+它會刪掉文字與錄音、永久刪除錄音的儲存物件、清掉 git 歷史，再檢查現在的檔案、每個 commit、儲存物件和撤回前的版本都拿不到。看到 PASS 才回信告知使用者已刪除。

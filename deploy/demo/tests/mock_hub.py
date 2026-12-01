@@ -2,7 +2,7 @@
 """A stand-in for the Hugging Face Hub that accepts dataset commits, for testing corrections without a real token.
 
     python3 deploy/demo/tests/mock_hub.py 8790 &
-    HF_ENDPOINT=http://127.0.0.1:8790 BB_FEEDBACK_REPO=OpenFormosa/test BB_FEEDBACK_TOKEN=x BB_FAKE=1 uvicorn ...
+    HF_ENDPOINT=http://127.0.0.1:8790 BB_FEEDBACK=1 BB_FEEDBACK_REPO=OpenFormosa/test BB_FEEDBACK_TOKEN=x BB_FAKE=1 uvicorn ...
 
 It answers the four requests huggingface_hub makes for a commit (pre-upload, LFS batch, LFS upload, commit) and keeps
 every committed file in memory. GET /_mock/files lists them as {path: base64 content}; POST /_mock/fail makes the

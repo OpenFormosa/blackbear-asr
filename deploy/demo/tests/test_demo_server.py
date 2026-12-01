@@ -104,7 +104,7 @@ def test_metrics_count_finished_jobs():
 # ------------------------------------------------------------------------------------------------ corrections
 # Start the server with a stand-in for the Hugging Face Hub (tests/mock_hub.py) to run these:
 #   python3 deploy/demo/tests/mock_hub.py 8790 &
-#   HF_ENDPOINT=http://127.0.0.1:8790 BB_FEEDBACK_REPO=OpenFormosa/test BB_FEEDBACK_TOKEN=x BB_FEEDBACK_FLUSH=1 \
+#   HF_ENDPOINT=http://127.0.0.1:8790 BB_FEEDBACK=1 BB_FEEDBACK_REPO=OpenFormosa/test BB_FEEDBACK_TOKEN=x BB_FEEDBACK_FLUSH=1 \
 #     BB_FAKE=1 BB_WORKERS=2 python -m uvicorn server:app --app-dir deploy/demo --port 8765 &
 #   BB_DEMO_URL=http://127.0.0.1:8765 BB_MOCK_HUB_URL=http://127.0.0.1:8790 pytest deploy/demo/tests
 HUB = os.environ.get('BB_MOCK_HUB_URL', '')
@@ -159,12 +159,11 @@ def test_corrections_reach_the_dataset_without_visitor_ip():
             files = await hub_files(c, before + 3)
             ja = next(json.loads(d) for p, d in files.items() if p.endswith(r.json()['code'] + '.json'))
             jb = next(json.loads(d) for p, d in files.items() if p.endswith(rb.json()['code'] + '.json'))
-            assert ja['model_text'] == a['text'] and ja['corrected_text'] == '對的字' and ja['audio'] is None
+            assert ja['corrected_text'] == '對的字' and ja['audio'] is None
             assert jb['audio'] == rb.json()['code'] + '.wav' and jb['consent'] and jb['audio_seconds'] == 3.0
             for rec in (ja, jb):
                 assert not any('10.9.0' in str(v) for v in rec.values())                     # no IP in the record
-                assert set(rec) == {'id', 'time', 'model', 'language', 'hotwords', 'model_text', 'corrected_text',
-                                    'audio', 'audio_seconds', 'consent'}
+                assert set(rec) == {'id', 'time', 'model', 'language', 'corrected_text', 'audio', 'audio_seconds', 'consent'}
             wav = next(d for p, d in files.items() if p.endswith(jb['audio']))
             with wave.open(io.BytesIO(wav)) as w:
                 assert w.getframerate() == 16000 and w.readframes(w.getnframes()) == pcm(3.)
@@ -183,4 +182,23 @@ def test_failed_upload_is_tried_again():
             m = (await c.get(URL + '/metrics')).text
             errors = next(int(x.split()[1]) for x in m.splitlines() if x.startswith('blackbear_demo_correction_upload_errors_total'))
             assert errors >= 1
+    asyncio.run(run())
+
+
+@needs_hub
+def test_only_the_confirmed_text_is_stored():
+    """A phone number the model heard (here via a hotword, which the stub echoes) and the visitor deleted from the
+    corrected text must not reach the dataset: neither the original transcript nor the hotwords are stored."""
+    async def run():
+        async with httpx.AsyncClient(timeout=30) as c:
+            before = len((await c.get(HUB + '/_mock/files')).json()['files'])
+            j = await wait_done(c, (await submit(c, '10.9.2.1', hotwords='0912345678, 王小明')).json()['id'])
+            assert '0912345678' in j['text']                                   # the transcript does contain it
+            r = await fix(c, j['id'], '請打給我', ip='10.9.2.1')
+            assert r.status_code == 200, r.text
+            files = await hub_files(c, before + 1)
+            mine = {p: d for p, d in files.items() if r.json()['code'] in p}
+            assert mine and all(b'0912345678' not in d and '王小明'.encode() not in d for d in mine.values())
+            rec = json.loads(next(iter(mine.values())))
+            assert rec['corrected_text'] == '請打給我' and 'model_text' not in rec and 'hotwords' not in rec
     asyncio.run(run())
