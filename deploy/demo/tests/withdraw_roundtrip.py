@@ -9,14 +9,18 @@ It needs a Hugging Face login with write access to the dataset, and
      only. Their codes start with 0000- and their text says they are test data;
   2. checks that the Hub keeps every file of both as an LFS object;
   3. withdraws A with withdraw.py and expects PASS;
-  4. checks that B is still there, byte for byte;
+  4. checks that B is still there and unchanged (by its stored hash, without downloading it);
   5. withdraws B and expects PASS.
+Nothing is downloaded before a withdrawal, as in real use right after a visitor sends a correction. If withdraw.py
+says WAIT, it checks again every 5 minutes for up to --wait minutes and reports how long the copy stayed reachable.
 It ends with PASS or FAIL and exits with 1 on FAIL. Test data it uploaded is withdrawn even when a step fails.
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import io
+import re
 import json
 import math
 import secrets
@@ -29,7 +33,7 @@ from pathlib import Path
 DEMO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(DEMO))
 import feedback_store  # noqa: E402
-from withdraw import REPO, fetch  # noqa: E402
+from withdraw import REPO  # noqa: E402
 
 
 def tone(seconds: float = 1.0) -> bytes:
@@ -54,17 +58,31 @@ def correction(code: str, with_audio: bool) -> list[tuple[str, bytes]]:
     return files
 
 
-def withdraw(code: str, repo: str) -> bool:
-    r = subprocess.run([sys.executable, str(DEMO / 'withdraw.py'), code, '--yes', '--repo', repo],
-                       capture_output=True, text=True)
+def run_withdraw(*args: str) -> tuple[int, str]:
+    r = subprocess.run([sys.executable, str(DEMO / 'withdraw.py'), *args], capture_output=True, text=True)
     print('   ', (r.stdout + r.stderr).strip().replace('\n', '\n    '))
-    return r.returncode == 0 and 'PASS' in r.stdout
+    return r.returncode, r.stdout
+
+
+def withdraw(code: str, repo: str, wait_minutes: int) -> bool:
+    """True once withdraw.py says PASS, rechecking a WAIT every 5 minutes for up to wait_minutes."""
+    rc, out = run_withdraw(code, '--yes', '--repo', repo)
+    m = re.search(r'old revision: ([0-9a-f]{40})', out)
+    start = time.time()
+    while rc == 3 and m and time.time() - start < wait_minutes * 60:
+        time.sleep(300)
+        print(f'    recheck after {(time.time() - start) / 60:.0f} min:')
+        rc, out = run_withdraw(code, '--recheck', m.group(1), '--repo', repo)
+    if rc == 3:
+        print(f'    still reachable after {wait_minutes} min')
+    return rc == 0
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--repo', default=REPO)
     ap.add_argument('--yes', action='store_true', help='really upload and withdraw test data')
+    ap.add_argument('--wait', type=int, default=60, help='minutes to keep rechecking a WAIT (default 60)')
     a = ap.parse_args()
     from huggingface_hub import HfApi
     api = HfApi()
@@ -89,12 +107,13 @@ def main() -> int:
         if not_lfs or len(infos) != len(files_a + files_b):
             problems.append(f'not LFS objects: {not_lfs}')
         print(f'3. withdraw {code_a}')
-        if withdraw(code_a, a.repo):
+        if withdraw(code_a, a.repo, a.wait):
             uploaded.remove(code_a)
         else:
             problems.append(f'withdrawing {code_a} did not PASS')
-        head = api.list_repo_commits(a.repo, repo_type='dataset')[0].commit_id
-        kept = all(fetch(api, a.repo, p, head) == d for p, d in files_b)
+        now = {i.path: i for i in api.get_paths_info(a.repo, [p for p, _ in files_b], repo_type='dataset')}
+        kept = all(p in now and now[p].lfs and now[p].lfs['sha256'] == hashlib.sha256(d).hexdigest()
+                   for p, d in files_b)
         print(f'4. {code_b} still there and unchanged: {kept}')
         if not kept:
             problems.append(f'{code_b} was changed or removed by withdrawing {code_a}')
@@ -103,7 +122,7 @@ def main() -> int:
     finally:
         for code in list(uploaded):
             print(f'5. withdraw {code}' if code == code_b else f'   clean up: withdraw {code}')
-            if withdraw(code, a.repo):
+            if withdraw(code, a.repo, a.wait):
                 uploaded.remove(code)
             else:
                 problems.append(f'withdrawing {code} did not PASS')

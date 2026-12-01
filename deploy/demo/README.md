@@ -115,13 +115,13 @@
 | `corrected_text` | 使用者改好、確認送出的文字 |
 | `audio`、`audio_seconds`、`consent` | 錄音檔名、長度、同意文字的版本；沒附錄音時都是 `null` |
 
-**撤回**：使用者把代碼寄到 hello@openformosa.com。在有資料集寫入權限的電腦上執行 `python deploy/demo/withdraw.py 代碼 --yes`。只刪檔案不夠：舊的 commit 還留著這兩個檔案。所以腳本會刪檔、永久刪除它們的 LFS 物件、清掉 git 歷史，最後檢查現在的檔案、每個 commit、儲存物件都沒有它們，而且撤回前的版本實際下載不到內容（只問檔案資訊不算，Hub 刪掉內容後仍會回答大小和雜湊）。有一項沒過，或有檔案不是 LFS 物件，就回報 FAIL。
+**撤回**：使用者把代碼寄到 hello@openformosa.com。在有資料集寫入權限的電腦上執行 `python deploy/demo/withdraw.py 代碼 --yes`。只刪檔案不夠：舊的 commit 還留著這兩個檔案。所以腳本會刪檔、永久刪除它們的 LFS 物件、清掉 git 歷史，最後檢查現在的檔案、每個 commit、儲存物件都沒有它們，而且撤回前的版本實際下載不到內容（只問檔案資訊不算，Hub 刪掉內容後仍會回答大小和雜湊）。有一項沒過，或有檔案不是 LFS 物件，就回報 FAIL。Hub 的下載伺服器可能還留著最近被下載過的副本，刪掉儲存物件後仍會給一陣子（12/1 實測：先下載過的錄音，刪除 4 分鐘後還拿得到；沒下載過的立刻 403）。所以腳本刪除前不下載任何內容；只剩舊版本還拿得到內容時回報 WAIT，並印出稍後重查的 `--recheck` 指令。看到 PASS 才回信告知使用者。收到撤回時，也要刪掉維護者電腦上下載過的副本。
 
 **設定**（一次）：
 
 1. 在 Hugging Face 建立**私有**資料集 `OpenFormosa/blackbear-asr-feedback`，把 `feedback-dataset-card.md` 放成它的 README，並在 `.gitattributes` 加一行 `data/** filter=lfs diff=lfs merge=lfs -text`。
 2. 建立 fine-grained token，只給這個資料集寫入權限，其他全部不勾。
-3. 用測試資料驗證撤回：在有寫入權限的電腦上執行 `python deploy/demo/tests/withdraw_roundtrip.py --yes`。它用伺服器同一段程式上傳兩筆假的修正（一筆含錄音），確認都存成 LFS，撤回第一筆、確認第二筆沒被動到，再撤回第二筆。最後要看到 PASS。
+3. 用測試資料驗證撤回：在有寫入權限的電腦上執行 `python deploy/demo/tests/withdraw_roundtrip.py --yes`。它用伺服器同一段程式上傳兩筆假的修正（一筆含錄音），確認都存成 LFS，撤回第一筆、確認第二筆沒被動到，再撤回第二筆。過程中不下載任何內容；遇到 WAIT 會每 5 分鐘重查。最後要看到 PASS。
 4. 主機上：在 `/etc/blackbear-demo.env` 加 `BB_FEEDBACK_REPO=OpenFormosa/blackbear-asr-feedback`，用下面的指令貼上 token（畫面不顯示、不進 shell 歷史）：
    ```bash
    ssh -t 使用者@主機 sudo bash /opt/blackbear-demo/src/deploy/demo/set-secret.sh BB_FEEDBACK_TOKEN
