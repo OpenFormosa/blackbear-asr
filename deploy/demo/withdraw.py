@@ -18,8 +18,10 @@ record in LFS (feedback_store.py). A file kept as a regular git file is still se
 Hub's garbage collection runs; the script deletes it anyway and reports FAIL.
 
 The Hub's download servers can keep a copy of a file that was downloaded recently for a while after the stored
-object is gone. So the script never downloads anything before it deletes, and when the only thing left is the old
-revision still handing out content, it reports WAIT (exit 3) and prints the --recheck command to run later.
+object is gone. So the script never downloads anything before it deletes, and it waits --settle seconds after
+deleting before its first download: the deletion takes a moment to reach the storage, and a download in that moment
+puts a fresh copy in the cache (seen on 12/1). When the only thing left is the old revision still handing out
+content, it reports WAIT (exit 3) and prints the --recheck command to run later.
 Exit codes: 0 PASS, 1 FAIL, 2 bad input, 3 WAIT. Reply to the visitor only after PASS.
 """
 from __future__ import annotations
@@ -27,6 +29,7 @@ from __future__ import annotations
 import argparse
 import re
 import sys
+import time
 from urllib.parse import urlsplit
 
 from huggingface_hub import HfApi, get_hf_file_metadata, hf_hub_url
@@ -70,6 +73,8 @@ def main() -> int:
     ap.add_argument('code', help='the code the visitor sent, like 5842-C55B')
     ap.add_argument('--repo', default=REPO)
     ap.add_argument('--yes', action='store_true', help='really delete (default: only list)')
+    ap.add_argument('--settle', type=int, default=60, metavar='SECONDS',
+                    help='wait this long after deleting before the first download check (default 60)')
     ap.add_argument('--recheck', metavar='REVISION', help='only check that the old revision a withdrawal printed no '
                                                           'longer hands out the files')
     a = ap.parse_args()
@@ -106,6 +111,8 @@ def main() -> int:
     if stored:
         api.permanently_delete_lfs_files(a.repo, stored, rewrite_history=True, **kw)
     api.super_squash_history(a.repo, commit_message='Squash history after a withdrawal', **kw)
+    print(f'deleted; waiting {a.settle} s before checking the old revision')
+    time.sleep(a.settle)
 
     problems = [f'{p} was a regular git file, not an LFS object' for p in not_lfs]
     if set(paths) & set(api.list_repo_files(a.repo, **kw)):
