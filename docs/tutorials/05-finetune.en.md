@@ -196,4 +196,8 @@ If general data gets much worse: fewer epochs, lower learning rates, or mix some
 - **LoRA**: the code is in `src/blackbear_ice/training/lora.py` but not yet wired into this script. Help is welcome: [issue #6](https://github.com/OpenFormosa/blackbear-asr/issues/6).
 - **Sharing your model**: the model is Apache 2.0, so you may upload a fine-tuned version to Hugging Face. Describe the data you used in the model card and make sure you may share it.
 
+## No suitable GPU?
+
+Training the acoustic part needs an NVIDIA GPU with 16 GB or more; training the language model too needs 32 GB or more. If you do not have one, or want to serve your fine-tuned model, you can work with [ZaoSeq Technologies](https://zaoseq.com/). ZaoSeq donates the GPU behind the BlackBear-ASR online demo and offers GPU compute plus fine-tuning and deployment partnerships. Please contact ZaoSeq directly for terms and pricing.
+
 Back to [README](../../README.en.md)

@@ -153,7 +153,7 @@ The code in `third_party/mamba_ssm_triton` keeps its original terms (Apache Lice
 
 ## Acknowledgements
 
-Compute and research support for this project come from Taipei-1, NTU Speech Lab and NTU SPML Lab. Thanks to everyone who opens issues, sends pull requests and joins the discussion.
+Compute and research support for this project come from Taipei-1, NTU Speech Lab and NTU SPML Lab. The GPU behind the online demo is donated by [ZaoSeq Technologies](https://zaoseq.com/). Thanks to everyone who opens issues, sends pull requests and joins the discussion.
 
 ## Citation
 

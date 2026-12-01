@@ -1,0 +1,444 @@
+"""BlackBear-ASR public demo server.
+
+One GPU, many visitors. The server keeps a fair queue in memory, feeds it to several model processes on the same
+GPU, and pushes queue position and results to each browser over a WebSocket.
+
+    uvicorn server:app --app-dir deploy/demo --host 127.0.0.1 --port 8000
+
+It listens on 127.0.0.1 only. Visitors reach it through a Cloudflare Tunnel (see deploy/demo/README.md), so
+Cloudflare's WAF, rate limiting and Turnstile sit in front of it.
+
+Every setting is an environment variable (see deploy/demo/demo.env.example). BB_FAKE=1 swaps the model for a stub
+so the queue, limits and web page can be tested on a machine without a GPU.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import math
+import multiprocessing as mp
+import os
+import queue
+import secrets
+import threading
+import time
+from collections import deque
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import numpy as np
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse, Response
+
+SAMPLE_RATE = 16000
+HERE = Path(__file__).resolve().parent
+
+
+def _env(name: str, default: str) -> str:
+    return os.environ.get(name, default).strip()
+
+
+@dataclass
+class Settings:
+    model: str = _env('BB_MODEL', 'OpenFormosa/blackbear-asr')
+    workers: int = int(_env('BB_WORKERS', '3'))              # model processes on the one GPU (about 5.4 GB each at peak)
+    max_seconds: float = float(_env('BB_MAX_SECONDS', '60'))
+    queue_max: int = int(_env('BB_QUEUE_MAX', '40'))          # waiting jobs, all visitors together
+    ip_active: int = int(_env('BB_IP_ACTIVE', '1'))           # waiting or running jobs per visitor
+    ip_per_hour: int = int(_env('BB_IP_PER_HOUR', '30'))
+    turnstile_secret: str = _env('BB_TURNSTILE_SECRET', '')
+    turnstile_sitekey: str = _env('BB_TURNSTILE_SITEKEY', '')
+    allowed_origins: list[str] = field(default_factory=lambda: [o for o in _env(
+        'BB_ALLOWED_ORIGINS', 'https://openformosa.com,https://voidful-blackbear-asr-demo.static.hf.space').split(',') if o])
+    trust_cf: bool = _env('BB_TRUST_CF', '1') == '1'          # take the visitor IP from CF-Connecting-IP (only behind the tunnel)
+    ga_id: str = _env('BB_GA_ID', '')
+    result_ttl: float = 600.
+    fake: bool = _env('BB_FAKE', '0') == '1'
+    job_timeout: float = float(_env('BB_JOB_TIMEOUT', '120'))
+
+
+S = Settings()
+LANGUAGES = {'zh', 'nan', 'auto'}
+MODES = {'transcribe', 'ask'}
+
+
+# ---------------------------------------------------------------------------------------------- model processes
+def worker_main(idx: int, tasks, results, model: str, fake: bool) -> None:
+    """One model copy. Reads (job_id, mode, pcm_bytes, params) and answers ('done' | 'error', idx, job_id, text, seconds)."""
+    if fake:
+        asr = None
+    else:
+        import torch
+        from blackbear_ice.api import BlackBearASR
+        asr = BlackBearASR.from_pretrained(model, device='cuda', token=os.environ.get('HF_TOKEN') or None)
+        torch.set_grad_enabled(False)
+    results.put(('ready', idx, None, None, 0.))
+    while True:
+        item = tasks.get()
+        if item is None:
+            return
+        job_id, mode, pcm, params = item
+        t0 = time.monotonic()
+        try:
+            wav = np.frombuffer(pcm, dtype=np.int16)
+            if asr is None:
+                time.sleep(float(params.get('fake_delay', 0.4 + len(wav) / SAMPLE_RATE * 0.05)))
+                text = f'（測試模式）{mode}，{len(wav) / SAMPLE_RATE:.1f} 秒，語言 {params.get("language")}'
+            elif mode == 'ask':
+                text = asr.ask(wav, params['question'], sample_rate=SAMPLE_RATE)
+            else:
+                text = asr.transcribe(wav, sample_rate=SAMPLE_RATE, language=params['language'],
+                                      hotwords=params.get('hotwords') or None)
+            results.put(('done', idx, job_id, text, time.monotonic() - t0))
+        except Exception as e:  # keep the process alive; one bad request must not take a model copy down
+            if asr is not None:
+                import torch
+                torch.cuda.empty_cache()
+            results.put(('error', idx, job_id, f'{type(e).__name__}', time.monotonic() - t0))
+
+
+@dataclass
+class Job:
+    id: str
+    ip: str
+    mode: str
+    pcm: bytes
+    params: dict
+    seconds: float
+    created: float = field(default_factory=time.monotonic)
+    status: str = 'queued'            # queued | running | done | error | cancelled
+    result: str | None = None
+    error: str | None = None
+    worker: int | None = None
+    started: float | None = None
+    finished: float | None = None
+
+
+class Changes:
+    """Wake every waiting WebSocket when anything in the queue moves."""
+
+    def __init__(self):
+        self._ev = asyncio.Event()
+
+    def notify(self):
+        self._ev.set(); self._ev = asyncio.Event()
+
+    async def wait(self, timeout: float) -> None:
+        try:
+            await asyncio.wait_for(self._ev.wait(), timeout)
+        except asyncio.TimeoutError:
+            pass
+
+
+class Engine:
+    def __init__(self, s: Settings):
+        self.s = s
+        self.ctx = mp.get_context('spawn')
+        self.results = self.ctx.Queue()
+        self.tasks: list = []
+        self.procs: list = []
+        self.ready: set[int] = set()
+        self.idle: set[int] = set()
+        self.running: dict[int, Job] = {}
+        self.pending: deque[Job] = deque()
+        self.jobs: dict[str, Job] = {}
+        self.ip_hits: dict[str, deque[float]] = {}
+        self.sec_per_job = 3.0          # moving average, used for the waiting-time estimate
+        self.changes: Changes | None = None
+        self.loop: asyncio.AbstractEventLoop | None = None
+        self._stop = threading.Event()
+
+    # -------------------------------------------------- lifecycle
+    def start(self, loop: asyncio.AbstractEventLoop):
+        self.loop = loop; self.changes = Changes()
+        for i in range(self.s.workers):
+            self.tasks.append(self.ctx.Queue()); self.procs.append(None); self._spawn(i)
+        threading.Thread(target=self._read_results, daemon=True).start()
+
+    def _spawn(self, i: int):
+        p = self.ctx.Process(target=worker_main, args=(i, self.tasks[i], self.results, self.s.model, self.s.fake), daemon=True)
+        p.start(); self.procs[i] = p
+
+    def stop(self):
+        self._stop.set()
+        for q in self.tasks:
+            q.put(None)
+        for p in self.procs:
+            if p is not None: p.join(timeout=5)
+
+    def _read_results(self):
+        while not self._stop.is_set():
+            try:
+                msg = self.results.get(timeout=1)
+            except queue.Empty:
+                continue
+            self.loop.call_soon_threadsafe(self._on_result, msg)
+
+    def _on_result(self, msg):
+        kind, idx, job_id, text, secs = msg
+        if kind == 'ready':
+            self.ready.add(idx); self.idle.add(idx)
+        else:
+            job = self.running.pop(idx, None)
+            self.idle.add(idx)
+            if job is not None and job.id == job_id:
+                job.finished = time.monotonic()
+                if kind == 'done':
+                    job.status, job.result = 'done', text
+                    self.sec_per_job = 0.8 * self.sec_per_job + 0.2 * secs
+                else:
+                    job.status, job.error = 'error', '辨識時發生錯誤，請再試一次。'
+                job.pcm = b''
+        self._dispatch()
+
+    async def watchdog(self):
+        """Restart a model process that died or hangs; its job is reported as failed."""
+        while True:
+            await asyncio.sleep(5)
+            now = time.monotonic()
+            for i, p in enumerate(self.procs):
+                job = self.running.get(i)
+                hung = job is not None and job.started is not None and now - job.started > self.s.job_timeout
+                if (p is not None and not p.is_alive()) or hung:
+                    if hung: p.kill()
+                    self.ready.discard(i); self.idle.discard(i)
+                    if job is not None:
+                        self.running.pop(i, None)
+                        job.status, job.error, job.finished, job.pcm = 'error', '這次辨識逾時，請再試一次。', now, b''
+                    self.tasks[i] = self.ctx.Queue(); self._spawn(i)
+                    self.changes.notify()
+            for jid in [j for j, job in self.jobs.items() if job.finished and now - job.finished > self.s.result_ttl]:
+                self.jobs.pop(jid, None)
+            for jid in [j for j, job in self.jobs.items() if job.status == 'queued' and now - job.created > 900]:
+                self.cancel(jid)
+
+    # -------------------------------------------------- queue
+    def _dispatch(self):
+        while self.pending and self.idle:
+            job = self.pending.popleft()
+            if job.status != 'queued':
+                continue
+            i = min(self.idle); self.idle.discard(i)
+            job.status, job.worker, job.started = 'running', i, time.monotonic()
+            self.running[i] = job
+            self.tasks[i].put((job.id, job.mode, job.pcm, job.params))
+        self.changes.notify()
+
+    def admit(self, ip: str) -> str | None:
+        """None when the visitor may submit, else the reason shown to them."""
+        now = time.time()
+        hits = self.ip_hits.setdefault(ip, deque())
+        while hits and now - hits[0] > 3600:
+            hits.popleft()
+        if len(hits) >= self.s.ip_per_hour:
+            return '這一小時的試用次數已用完，請稍後再來。'
+        active = sum(1 for j in self.jobs.values() if j.ip == ip and j.status in ('queued', 'running'))
+        if active >= self.s.ip_active:
+            return '你已經有一段聲音在處理中，請等它完成。'
+        if sum(1 for j in self.pending if j.status == 'queued') >= self.s.queue_max:
+            return '現在人太多，排隊已滿，請過幾分鐘再試。'
+        return None
+
+    def submit(self, job: Job):
+        self.ip_hits.setdefault(job.ip, deque()).append(time.time())
+        self.jobs[job.id] = job; self.pending.append(job)
+        self._dispatch()
+
+    def cancel(self, job_id: str):
+        job = self.jobs.get(job_id)
+        if job is not None and job.status == 'queued':
+            job.status, job.finished, job.pcm = 'cancelled', time.monotonic(), b''
+            self.changes.notify()
+
+    def position(self, job: Job) -> int:
+        n = 0
+        for j in self.pending:
+            if j.status != 'queued':
+                continue
+            n += 1
+            if j is job:
+                return n
+        return 0
+
+    def snapshot(self, job: Job) -> dict:
+        d = {'type': 'status', 'id': job.id, 'status': job.status}
+        if job.status == 'queued':
+            pos = self.position(job); lanes = max(1, len(self.ready))
+            d.update(position=pos, eta=round(math.ceil(pos / lanes) * self.sec_per_job + self.sec_per_job))
+        elif job.status == 'running':
+            d.update(eta=round(max(1., self.sec_per_job - (time.monotonic() - (job.started or time.monotonic())))))
+        elif job.status == 'done':
+            d.update(text=job.result, seconds=round((job.finished or 0) - (job.started or 0), 2))
+        elif job.status == 'error':
+            d.update(message=job.error)
+        return d
+
+    def status(self) -> dict:
+        waiting = sum(1 for j in self.pending if j.status == 'queued'); lanes = max(1, len(self.ready))
+        return {'ready': len(self.ready), 'workers': self.s.workers, 'waiting': waiting, 'running': len(self.running),
+                'eta': round(math.ceil(waiting / lanes) * self.sec_per_job + self.sec_per_job), 'max_seconds': self.s.max_seconds}
+
+
+# ---------------------------------------------------------------------------------------------- HTTP
+engine = Engine(S)
+app = FastAPI(title='BlackBear-ASR demo', docs_url=None, redoc_url=None, openapi_url=None)
+app.add_middleware(CORSMiddleware, allow_origins=S.allowed_origins, allow_methods=['GET', 'POST'], allow_headers=['*'])
+
+MAX_PCM = int(S.max_seconds * SAMPLE_RATE * 2 * 1.02)      # 16-bit mono at 16 kHz, with a little slack
+MAX_BODY = MAX_PCM + 64 * 1024
+
+
+@app.on_event('startup')
+async def _startup():
+    engine.start(asyncio.get_running_loop())
+    asyncio.create_task(engine.watchdog())
+
+
+@app.on_event('shutdown')
+async def _shutdown():
+    engine.stop()
+
+
+@app.middleware('http')
+async def _limits(request: Request, call_next):
+    cl = request.headers.get('content-length')
+    if cl is not None and cl.isdigit() and int(cl) > MAX_BODY:
+        return JSONResponse({'detail': '檔案太大。'}, status_code=413)
+    resp = await call_next(request)
+    resp.headers['X-Content-Type-Options'] = 'nosniff'
+    resp.headers['Referrer-Policy'] = 'strict-origin-when-cross-origin'
+    resp.headers['Permissions-Policy'] = 'microphone=(self)'
+    return resp
+
+
+def client_ip(headers, fallback: str) -> str:
+    if S.trust_cf and headers.get('cf-connecting-ip'):
+        return headers['cf-connecting-ip']
+    return fallback
+
+
+async def verify_turnstile(token: str, ip: str) -> bool:
+    if not S.turnstile_secret:
+        return True                     # local testing; production sets BB_TURNSTILE_SECRET
+    if not token:
+        return False
+    import httpx
+    try:
+        async with httpx.AsyncClient(timeout=8) as c:
+            r = await c.post('https://challenges.cloudflare.com/turnstile/v0/siteverify',
+                             data={'secret': S.turnstile_secret, 'response': token, 'remoteip': ip})
+        return bool(r.json().get('success'))
+    except Exception:
+        return False
+
+
+@app.get('/api/config')
+async def config():
+    return {'turnstileSiteKey': S.turnstile_sitekey, 'maxSeconds': S.max_seconds, 'gaId': S.ga_id}
+
+
+@app.get('/api/status')
+async def status():
+    return engine.status()
+
+
+@app.post('/api/jobs')
+async def create_job(request: Request, audio: UploadFile = File(...), mode: str = Form('transcribe'),
+                     language: str = Form('auto'), hotwords: str = Form(''), question: str = Form(''),
+                     turnstile: str = Form('')):
+    ip = client_ip(request.headers, request.client.host if request.client else '?')
+    if mode not in MODES or language not in LANGUAGES:
+        raise HTTPException(400, '參數不正確。')
+    pcm = await audio.read(MAX_BODY + 1)
+    if len(pcm) > MAX_PCM or len(pcm) % 2:
+        raise HTTPException(413, f'一次最多 {int(S.max_seconds)} 秒。')
+    seconds = len(pcm) / 2 / SAMPLE_RATE
+    if seconds < 0.3:
+        raise HTTPException(400, '聲音太短，請至少錄 1 秒。')
+    params: dict = {'language': language}
+    if mode == 'ask':
+        question = question.strip()[:100]
+        if not question:
+            raise HTTPException(400, '請輸入想問的問題。')
+        params['question'] = question
+    words = [w.strip()[:20] for w in hotwords.replace('，', ',').replace('、', ',').split(',') if w.strip()][:10]
+    if words:
+        params['hotwords'] = words
+    reason = engine.admit(ip)
+    if reason:
+        raise HTTPException(429, reason)
+    if not await verify_turnstile(turnstile, ip):
+        raise HTTPException(403, '安全驗證沒有通過，請重新整理頁面再試。')
+    job = Job(id=secrets.token_urlsafe(12), ip=ip, mode=mode, pcm=pcm, params=params, seconds=seconds)
+    engine.submit(job)
+    return engine.snapshot(job)
+
+
+@app.get('/api/jobs/{job_id}')
+async def get_job(job_id: str):
+    job = engine.jobs.get(job_id)
+    if job is None:
+        raise HTTPException(404, '找不到這筆工作，可能已過期。')
+    return engine.snapshot(job)
+
+
+@app.post('/api/jobs/{job_id}/cancel')
+async def cancel_job(job_id: str):
+    engine.cancel(job_id)
+    return {'ok': True}
+
+
+@app.websocket('/api/jobs/{job_id}/ws')
+async def job_ws(ws: WebSocket, job_id: str):
+    origin = ws.headers.get('origin')
+    if origin and S.allowed_origins and origin not in S.allowed_origins and origin != f'https://{ws.headers.get("host")}':
+        await ws.close(code=1008); return
+    await ws.accept()
+    job = engine.jobs.get(job_id)
+    if job is None:
+        await ws.send_json({'type': 'status', 'id': job_id, 'status': 'error', 'message': '找不到這筆工作，可能已過期。'})
+        await ws.close(); return
+
+    async def read_client():
+        try:
+            while True:
+                msg = await ws.receive_text()
+                if msg == 'cancel':
+                    engine.cancel(job_id)
+        except WebSocketDisconnect:
+            engine.cancel(job_id)        # visitor left while waiting: free the place in line
+        except Exception:
+            pass
+
+    reader = asyncio.create_task(read_client())
+    last = None
+    try:
+        while not reader.done():
+            snap = engine.snapshot(job)
+            if snap != last:
+                await ws.send_json(snap); last = snap
+            else:
+                await ws.send_json({'type': 'ping'})      # Cloudflare drops idle WebSockets after about 100 s
+            if job.status in ('done', 'error', 'cancelled'):
+                break
+            await engine.changes.wait(20)
+    except Exception:
+        pass
+    finally:
+        reader.cancel()
+        try:
+            await ws.close()
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------------------------- web page
+@app.get('/')
+async def index():
+    return FileResponse(HERE / 'web' / 'index.html', headers={'Cache-Control': 'no-cache'})
+
+
+@app.get('/healthz')
+async def healthz():
+    return Response('ok' if engine.ready else 'starting', status_code=200 if engine.ready else 503)

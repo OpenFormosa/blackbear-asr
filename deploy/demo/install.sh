@@ -1,0 +1,139 @@
+#!/usr/bin/env bash
+# Install or update the BlackBear-ASR demo on a fresh Ubuntu GPU host. Safe to run again: it only adds what is missing
+# and restarts the services. Nothing on the host is needed except this script and /etc/blackbear-demo.env.
+#
+#   sudo cp demo.env.example /etc/blackbear-demo.env && sudo chmod 600 /etc/blackbear-demo.env   # then fill it in
+#   curl -fsSL https://raw.githubusercontent.com/OpenFormosa/blackbear-asr/main/deploy/demo/install.sh | sudo bash
+#   sudo bash install.sh <git-ref>          # pin a branch, tag or commit (default: main)
+set -euo pipefail
+
+REF="${1:-main}"
+REPO="https://github.com/OpenFormosa/blackbear-asr.git"
+APP=/opt/blackbear-demo
+ENV_FILE=/etc/blackbear-demo.env
+USER_NAME=blackbear
+
+say() { printf '\n== %s\n' "$*"; }
+[ "$(id -u)" -eq 0 ] || { echo "run with sudo"; exit 1; }
+[ -f "$ENV_FILE" ] || { echo "missing $ENV_FILE (copy demo.env.example and fill it in)"; exit 1; }
+chmod 600 "$ENV_FILE"
+set -a; . "$ENV_FILE"; set +a
+: "${HF_TOKEN:?HF_TOKEN is empty in $ENV_FILE}"
+
+say "system packages"
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -qq
+apt-get install -y -qq git curl ca-certificates libsndfile1 >/dev/null
+nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader
+
+say "service user"
+id "$USER_NAME" >/dev/null 2>&1 || useradd --system --create-home --home-dir "$APP" --shell /usr/sbin/nologin "$USER_NAME"
+install -d -o "$USER_NAME" -g "$USER_NAME" "$APP"
+
+say "uv and Python 3.12"
+command -v uv >/dev/null || curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin UV_NO_MODIFY_PATH=1 sh
+export UV_CACHE_DIR="$APP/.cache/uv" UV_PYTHON_INSTALL_DIR="$APP/.python"
+as_app() { sudo -u "$USER_NAME" -H env UV_CACHE_DIR="$UV_CACHE_DIR" UV_PYTHON_INSTALL_DIR="$UV_PYTHON_INSTALL_DIR" "$@"; }
+
+say "code ($REF)"
+if [ -d "$APP/src/.git" ]; then
+  as_app git -C "$APP/src" fetch -q origin "$REF"
+  as_app git -C "$APP/src" checkout -q --force FETCH_HEAD
+else
+  as_app git clone -q "$REPO" "$APP/src"
+  as_app git -C "$APP/src" fetch -q origin "$REF"
+  as_app git -C "$APP/src" checkout -q --force FETCH_HEAD
+fi
+as_app git -C "$APP/src" log -1 --oneline
+
+say "Python environment"
+[ -x "$APP/venv/bin/python" ] || as_app uv venv -q --python 3.12 "$APP/venv"
+as_app uv pip install -q --python "$APP/venv/bin/python" torch==2.11.0 --index-url https://download.pytorch.org/whl/cu130
+as_app uv pip install -q --python "$APP/venv/bin/python" -e "$APP/src" fastapi "uvicorn[standard]" httpx python-multipart
+as_app "$APP/venv/bin/python" -c "import torch; assert torch.cuda.is_available(), 'CUDA not visible to torch'; print('torch', torch.__version__, torch.cuda.get_device_name(0))"
+
+say "model weights"
+as_app env HF_TOKEN="$HF_TOKEN" "$APP/venv/bin/python" - <<'PY'
+import os
+from huggingface_hub import snapshot_download
+p = snapshot_download('OpenFormosa/blackbear-asr', local_dir='/opt/blackbear-demo/model', token=os.environ['HF_TOKEN'])
+print('weights in', p)
+PY
+
+say "services"
+MPS_LINES=""
+if [ "${BB_MPS:-0}" = "1" ]; then
+  cat > /etc/systemd/system/blackbear-mps.service <<EOF
+[Unit]
+Description=NVIDIA MPS for the BlackBear-ASR demo
+After=multi-user.target
+[Service]
+Type=forking
+User=$USER_NAME
+Environment=CUDA_MPS_PIPE_DIRECTORY=$APP/mps/pipe
+Environment=CUDA_MPS_LOG_DIRECTORY=$APP/mps/log
+ExecStartPre=/usr/bin/mkdir -p $APP/mps/pipe $APP/mps/log
+ExecStart=/usr/bin/nvidia-cuda-mps-control -d
+ExecStop=/bin/sh -c 'echo quit | /usr/bin/nvidia-cuda-mps-control'
+Restart=on-failure
+[Install]
+WantedBy=multi-user.target
+EOF
+  MPS_LINES="Requires=blackbear-mps.service
+After=blackbear-mps.service"
+  systemctl daemon-reload; systemctl enable -q --now blackbear-mps.service
+else
+  systemctl disable -q --now blackbear-mps.service 2>/dev/null || true
+fi
+
+cat > /etc/systemd/system/blackbear-demo.service <<EOF
+[Unit]
+Description=BlackBear-ASR public demo
+After=network-online.target
+Wants=network-online.target
+$MPS_LINES
+
+[Service]
+User=$USER_NAME
+WorkingDirectory=$APP/src
+EnvironmentFile=$ENV_FILE
+Environment=BB_MODEL=$APP/model
+Environment=BB_TRUST_CF=1
+Environment=CUDA_MPS_PIPE_DIRECTORY=$APP/mps/pipe
+Environment=PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+ExecStart=$APP/venv/bin/uvicorn server:app --app-dir $APP/src/deploy/demo --host 127.0.0.1 --port 8000 --ws-ping-interval 20 --no-server-header
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=$APP
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl daemon-reload
+systemctl enable -q blackbear-demo.service
+systemctl restart blackbear-demo.service
+
+say "Cloudflare Tunnel"
+if [ -n "${CF_TUNNEL_TOKEN:-}" ]; then
+  if ! command -v cloudflared >/dev/null; then
+    curl -fsSL -o /tmp/cloudflared.deb https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb
+    dpkg -i /tmp/cloudflared.deb >/dev/null && rm -f /tmp/cloudflared.deb
+  fi
+  if ! systemctl list-unit-files cloudflared.service >/dev/null 2>&1 || ! systemctl is-enabled -q cloudflared.service 2>/dev/null; then
+    cloudflared service install "$CF_TUNNEL_TOKEN"
+  fi
+  systemctl restart cloudflared.service
+else
+  echo "CF_TUNNEL_TOKEN is empty: the demo runs on 127.0.0.1:8000 only"
+fi
+
+say "waiting for the model copies"
+for _ in $(seq 1 90); do
+  if curl -fsS http://127.0.0.1:8000/healthz >/dev/null 2>&1; then break; fi
+  sleep 5
+done
+curl -fsS http://127.0.0.1:8000/api/status && echo
+echo "logs: journalctl -u blackbear-demo -f"
