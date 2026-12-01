@@ -47,7 +47,7 @@ People in Taiwan often mix Mandarin, Taiwanese and English in one sentence. Mode
 | --- | --- |
 | Python | 3.12 or later |
 | OS | Linux, macOS |
-| Hardware | NVIDIA GPU recommended, about 5.4 GB GPU memory for one clip (bf16, batch 1, measured); CPU works but is slower |
+| Hardware | NVIDIA GPU recommended; 8 GB of GPU memory is enough. Inference on one clip of up to 30 s peaks at about 5.4 GB (bf16, batch 1, measured). CPU works but is slower. Fine-tuning needs more; see the [fine-tuning tutorial](docs/tutorials/05-finetune.en.md) |
 | Disk | About 5.4 GB of weights |
 
 See the [installation tutorial](docs/tutorials/01-install.md) (in Traditional Chinese) for details.
