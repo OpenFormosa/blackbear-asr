@@ -110,7 +110,7 @@ Environment=BB_MODEL=$APP/model
 Environment=BB_TRUST_CF=1
 Environment=CUDA_MPS_PIPE_DIRECTORY=$APP/mps/pipe
 Environment=PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
-ExecStart=$APP/venv/bin/uvicorn server:app --app-dir $APP/src/deploy/demo --host 127.0.0.1 --port 8000 --ws-ping-interval 20 --no-server-header
+ExecStart=$APP/venv/bin/uvicorn server:app --app-dir $APP/src/deploy/demo --host 127.0.0.1 --port 8000 --ws-ping-interval 20 --no-server-header --no-access-log --no-proxy-headers --log-level warning
 Restart=always
 RestartSec=5
 NoNewPrivileges=true

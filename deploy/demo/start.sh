@@ -21,7 +21,7 @@ if [ "$WHAT" = all ] || [ "$WHAT" = demo ]; then
     HOME="$APP" BB_MODEL="$APP/model" BB_TRUST_CF=1 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
       "${KEEP[@]}" demo setpriv --reuid=blackbear --regid=blackbear --init-groups \
       "$APP/venv/bin/uvicorn" server:app --app-dir "$APP/src/deploy/demo" --host 127.0.0.1 --port 8000 \
-      --ws-ping-interval 20 --no-server-header
+      --ws-ping-interval 20 --no-server-header --no-access-log --no-proxy-headers --log-level warning
   else
     echo "not starting the demo: no weights in $APP/model"
   fi
