@@ -155,6 +155,19 @@ else
   MISSING+=("Cloudflare Tunnel: run 'sudo bash $APP/src/deploy/demo/tunnel.sh' (browser login, no token), or set CF_TUNNEL_TOKEN")
 fi
 
+# Optional: let the uptime check (.github/workflows/demo-uptime.yml) bring the demo back after a container restart.
+# The key in restart-key.pub may only run "start.sh all ensure": no shell, no forwarding. See README.
+PUB="$APP/src/deploy/demo/restart-key.pub"
+if [ ! -d /run/systemd/system ] && [ -s "$PUB" ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then
+  say "restart key for the uptime check"
+  AK="$(getent passwd "$SUDO_USER" | cut -d: -f6)/.ssh/authorized_keys"
+  install -d -m 700 -o "$SUDO_USER" "$(dirname "$AK")"; touch "$AK"; chown "$SUDO_USER" "$AK"; chmod 600 "$AK"
+  if ! grep -qF "$(awk '{print $2}' "$PUB")" "$AK"; then
+    echo "command=\"sudo -n /bin/bash $APP/src/deploy/demo/start.sh all ensure\",restrict $(cat "$PUB")" >>"$AK"
+  fi
+  echo "added to $AK (forced command: start.sh all ensure)"
+fi
+
 if [ ${#MISSING[@]} -gt 0 ]; then
   say "still missing in $ENV_FILE"; printf ' - %s\n' "${MISSING[@]}"
   echo "fill them in, then run this script again"

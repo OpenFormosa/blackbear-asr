@@ -45,7 +45,7 @@
 
    它會安裝 Python 3.12、PyTorch（CUDA 13），建立 `blackbear-demo` 服務，開機會自動啟動。最後會列出還缺什麼。
 
-   **主機是容器、沒有 systemd 時**（例如 PID 1 不是 init），腳本會自動改用 `start.sh`：用 `keep.sh` 在背景執行服務和 tunnel，程式結束 5 秒後自動重開，記錄在 `/opt/blackbear-demo/run/`。容器重新啟動後沒有東西會自動把它們叫起來，要再執行一次 `sudo bash /opt/blackbear-demo/src/deploy/demo/start.sh`。
+   **主機是容器、沒有 systemd 時**（例如 PID 1 不是 init），腳本會自動改用 `start.sh`：用 `keep.sh` 在背景執行服務和 tunnel，程式結束 5 秒後自動重開，記錄在 `/opt/blackbear-demo/run/`。容器重新啟動之後怎麼辦，見下面的「容器重開之後」。
 
 3. 放模型權重，二選一：
 
@@ -80,6 +80,19 @@
    ```
 
    它也會確認 strace 真的有盯到伺服器（看得到連線進來），盯不到就直接判失敗，不會誤報通過。
+
+   GPU 在執行時編譯的 kernel 預設會快取成檔案（`~/.nv/ComputeCache`、`~/.cache/torch/kernels`）。這些檔案沒有聲音，但會讓這項檢查失敗，所以 `server.py` 一開始就設定 `CUDA_CACHE_DISABLE=1` 和 `USE_PYTORCH_KERNEL_CACHE=0`，編譯結果只留在記憶體。代價是每次重啟後第一批請求會慢一點。
+
+## 容器重開之後
+
+有 systemd 的主機不用管：服務開機就會啟動。
+
+沒有 systemd 的容器（例如造序的主機）裡，sshd 是平台從容器外面啟動的，沒有 entrypoint、rc.local、cron 這類可以掛開機腳本的地方。所以：
+
+- **重新叫起來**：`sudo bash /opt/blackbear-demo/src/deploy/demo/start.sh all ensure`。`ensure` 只啟動沒在跑的部分，已經在跑的不會被重啟，重複執行也安全。
+- **發現它掛了**：`.github/workflows/demo-uptime.yml` 每 15 分鐘檢查一次 `https://asr.openformosa.com/healthz`。連不上就開一個標籤為 `demo-down` 的 issue，恢復後自動關掉。
+- **自動重新啟動（選用）**：產生一把專用金鑰，公鑰放進 `deploy/demo/restart-key.pub`，私鑰存成 GitHub secret `DEMO_SSH_KEY`，再設定 repo 變數 `DEMO_SSH_TARGET`、`DEMO_SSH_PORT`、`DEMO_SSH_KNOWN_HOSTS`。`install.sh` 會把這把公鑰加進主機，並限制它只能執行上面那行 `start.sh all ensure`，不能開 shell，也不能轉送連線。之後上線檢查發現連不上時，會先自動重新叫起來。
+- **換了新主機**：檔案不會保留，照「部署」重跑一次。
 
 ## Cloudflare 設定（只要做一次）
 

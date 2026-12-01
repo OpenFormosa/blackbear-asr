@@ -35,6 +35,13 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 SAMPLE_RATE = 16000
 HERE = Path(__file__).resolve().parent
 
+# The GPU stack caches kernels it compiles at run time as files (~/.nv/ComputeCache, ~/.cache/torch/kernels).
+# Those files hold no audio, but the demo promises that the server opens no file for writing while it serves
+# requests, and tests/no_disk_writes.py checks exactly that. Keep compiled kernels in memory instead. The model
+# processes are spawned after this line, so they inherit both settings.
+os.environ.setdefault('CUDA_CACHE_DISABLE', '1')
+os.environ.setdefault('USE_PYTORCH_KERNEL_CACHE', '0')
+
 
 def _env(name: str, default: str) -> str:
     return os.environ.get(name, default).strip()
@@ -159,6 +166,7 @@ class Engine:
         self.jobs: dict[str, Job] = {}
         self.ip_hits: dict[str, deque[float]] = {}
         self.sec_per_job = 3.0          # moving average, used for the waiting-time estimate
+        self.counts = {'done': 0, 'error': 0, 'audio_seconds': 0.0}   # since start, for /metrics
         self.changes: Changes | None = None
         self.loop: asyncio.AbstractEventLoop | None = None
         self._stop = threading.Event()
@@ -201,8 +209,10 @@ class Engine:
                 if kind == 'done':
                     job.status, job.result = 'done', text
                     self.sec_per_job = 0.8 * self.sec_per_job + 0.2 * secs
+                    self.counts['done'] += 1; self.counts['audio_seconds'] += job.seconds
                 else:
                     job.status, job.error = 'error', '辨識時發生錯誤，請再試一次。'
+                    self.counts['error'] += 1
                 job.pcm = b''
         self._dispatch()
 
@@ -490,6 +500,17 @@ async def job_ws(ws: WebSocket, job_id: str):
 @app.get('/')
 async def index():
     return FileResponse(HERE / 'web' / 'index.html', headers={'Cache-Control': 'no-cache'})
+
+
+@app.get('/metrics')
+async def metrics():
+    """Counters in the Prometheus text format. The host's monitoring agent polls this path; it is also how we
+    count usage for the monthly report to the GPU sponsor. Nothing here identifies a user."""
+    st, c = engine.status(), engine.counts
+    rows = [('workers_ready', st['ready']), ('jobs_waiting', st['waiting']), ('jobs_running', st['running']),
+            ('jobs_done_total', c['done']), ('jobs_failed_total', c['error']),
+            ('audio_seconds_total', round(c['audio_seconds'], 1)), ('seconds_per_job', round(engine.sec_per_job, 2))]
+    return Response(''.join(f'blackbear_demo_{k} {v}\n' for k, v in rows), media_type='text/plain; version=0.0.4')
 
 
 @app.get('/healthz')

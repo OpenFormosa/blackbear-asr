@@ -87,3 +87,15 @@ def test_websocket_pushes_status_and_cancel_frees_the_place():
             for j in jobs[:-1]:
                 await wait_done(c, j['id'])
     asyncio.run(run())
+
+
+def test_metrics_count_finished_jobs():
+    async def run():
+        async with httpx.AsyncClient(timeout=30) as c:
+            before = dict(l.split() for l in (await c.get(URL + '/metrics')).text.splitlines())
+            r = await submit(c, '10.3.0.1', seconds=2)
+            assert (await wait_done(c, r.json()['id']))['status'] == 'done'
+            after = dict(l.split() for l in (await c.get(URL + '/metrics')).text.splitlines())
+            assert int(after['blackbear_demo_jobs_done_total']) == int(before['blackbear_demo_jobs_done_total']) + 1
+            assert float(after['blackbear_demo_audio_seconds_total']) >= float(before['blackbear_demo_audio_seconds_total']) + 2
+    asyncio.run(run())
