@@ -6,10 +6,15 @@ a normal upload, an upload that waits in line and is cancelled, an upload cut of
 upload without a length header. If any server process opens a file for writing during that time, the file is
 listed and the script exits with 1.
 
+With --with-correction it also sends a correction with the recording attached and waits until the server has
+uploaded it to the Hugging Face dataset, so the upload path is checked too. On the real host this adds one record
+to the dataset; its corrected text says it is a test, so it is easy to find and delete. --start always includes it
+and uploads to tests/mock_hub.py instead.
+
     # on the GPU host (needs root for strace):
     sudo python3 deploy/demo/tests/no_disk_writes.py --pid "$(systemctl show -p MainPID --value blackbear-demo)"
     # on a host without systemd (finds the uvicorn process of server:app itself):
-    sudo python3 deploy/demo/tests/no_disk_writes.py --pid auto
+    sudo python3 deploy/demo/tests/no_disk_writes.py --pid auto [--with-correction]
     # anywhere, against a stub model:
     python3 deploy/demo/tests/no_disk_writes.py --start
 
@@ -142,6 +147,32 @@ def scenarios(base: str, clip: bytes) -> None:
     assert request(base, 'GET', '/healthz')[0] == 200
 
 
+def metric(base: str, name: str) -> float:
+    with urllib.request.urlopen(base + '/metrics', timeout=10) as r:
+        for line in r.read().decode().splitlines():
+            if line.startswith(f'blackbear_demo_{name} '):
+                return float(line.split()[1])
+    return 0.
+
+
+def correction(base: str, clip: bytes) -> None:
+    # 5. a correction with the recording attached, all the way to the upload
+    run = int(time.time()) % 200
+    assert request(base, 'GET', '/api/config')[1].get('feedback'), 'corrections are not turned on in this server'
+    before = metric(base, 'corrections_uploaded_total')
+    code, j = request(base, 'POST', '/api/jobs', body(clip), ip=f'198.51.105.{run}')
+    assert code == 200, (code, j)
+    j = wait_final(base, j['id'])
+    meta = json.dumps({'job': j['id'], 'text': '（no_disk_writes 測試資料，可刪除）', 'audio': True}).encode()
+    code, r = request(base, 'POST', '/api/feedback', len(meta).to_bytes(4, 'little') + meta + clip, ip=f'198.51.105.{run}')
+    assert code == 200, (code, r)
+    t0 = time.time()
+    while metric(base, 'corrections_uploaded_total') <= before:
+        assert time.time() - t0 < 120, 'the correction was not uploaded within 2 minutes'
+        time.sleep(1)
+    print('5. correction with recording ->', r['code'], 'uploaded')
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     g = ap.add_mutually_exclusive_group(required=True)
@@ -149,15 +180,19 @@ def main() -> int:
     g.add_argument('--start', action='store_true', help='start a stub server (BB_FAKE=1) for the check')
     ap.add_argument('--url', default='http://127.0.0.1:8000')
     ap.add_argument('--seconds', type=float, default=60.)
+    ap.add_argument('--with-correction', action='store_true', help='also send a correction with the recording (see above)')
     a = ap.parse_args()
 
-    server = None
+    server = hub = None
     if a.start:
-        a.url = 'http://127.0.0.1:8799'
+        a.url = 'http://127.0.0.1:8799'; a.with_correction = True
         here = os.path.dirname(os.path.abspath(__file__))
+        hub = subprocess.Popen([sys.executable, os.path.join(here, 'mock_hub.py'), '8798'])
         server = subprocess.Popen([sys.executable, '-m', 'uvicorn', 'server:app', '--app-dir', os.path.dirname(here),
                                    '--host', '127.0.0.1', '--port', '8799', '--log-level', 'warning'],
-                                  env={**os.environ, 'BB_FAKE': '1', 'BB_WORKERS': '1', 'BB_TRUST_CF': '1'})
+                                  env={**os.environ, 'BB_FAKE': '1', 'BB_WORKERS': '1', 'BB_TRUST_CF': '1',
+                                       'HF_ENDPOINT': 'http://127.0.0.1:8798', 'BB_FEEDBACK_REPO': 'OpenFormosa/test',
+                                       'BB_FEEDBACK_TOKEN': 'x', 'BB_FEEDBACK_FLUSH': '2'})
         for _ in range(60):
             try:
                 if request(a.url, 'GET', '/api/status')[1].get('ready'):
@@ -183,17 +218,22 @@ def main() -> int:
     if tracer.poll() is not None or 'ptrace' in err or 'Operation not permitted' in err:
         print(f'FAIL: strace could not attach to the server processes: {err or "strace exited"}')
         if server is not None: server.terminate()
+        if hub is not None: hub.terminate()
         return 1
     print(f'watching {len(pids)} processes: {pids}')
     clip = pcm(a.seconds)
     print(f'test clip: {a.seconds:.0f} s, {len(clip) / 1e6:.2f} MB')
     try:
         scenarios(a.url, clip)
+        if a.with_correction:
+            correction(a.url, clip)
     finally:
         time.sleep(1)
         tracer.send_signal(signal.SIGINT); tracer.wait(timeout=10)
         if server is not None:
             server.terminate(); server.wait(timeout=10)
+        if hub is not None:
+            hub.terminate()
 
     writes, accepts = [], 0
     for line in open(log, errors='replace'):

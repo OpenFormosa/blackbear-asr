@@ -14,6 +14,8 @@ so the queue, limits and web page can be tested on a machine without a GPU.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import io
 import json
 import math
 import multiprocessing as mp
@@ -22,6 +24,7 @@ import queue
 import secrets
 import threading
 import time
+import wave
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -61,6 +64,11 @@ class Settings:
         'BB_ALLOWED_ORIGINS', 'https://openformosa.com,https://voidful-blackbear-asr-demo.static.hf.space').split(',') if o])
     trust_cf: bool = _env('BB_TRUST_CF', '1') == '1'          # take the visitor IP from CF-Connecting-IP (only behind the tunnel)
     ga_id: str = _env('BB_GA_ID', '')
+    # Corrections from visitors go to this private Hugging Face dataset. Empty = the page only links to a GitHub issue.
+    feedback_repo: str = _env('BB_FEEDBACK_REPO', '')
+    feedback_token: str = _env('BB_FEEDBACK_TOKEN', '')        # fine-grained token: write access to that dataset only
+    feedback_per_hour: int = int(_env('BB_FEEDBACK_PER_HOUR', '20'))
+    feedback_flush: float = float(_env('BB_FEEDBACK_FLUSH', '30'))   # seconds between uploads
     result_ttl: float = 600.
     fake: bool = _env('BB_FAKE', '0') == '1'
     job_timeout: float = float(_env('BB_JOB_TIMEOUT', '120'))
@@ -134,6 +142,8 @@ class Job:
     worker: int | None = None
     started: float | None = None
     finished: float | None = None
+    pcm_sha: bytes = b''              # fingerprint of the recording, to check audio sent back with a correction
+    feedback: str | None = None       # code of the correction sent for this job (one per job)
 
 
 class Changes:
@@ -305,8 +315,84 @@ class Engine:
                 'eta': round(math.ceil(waiting / lanes) * self.sec_per_job + self.sec_per_job), 'max_seconds': self.s.max_seconds}
 
 
+# ---------------------------------------------------------------------------------------------- corrections
+CONSENT_VERSION = '2026-12-01'      # date of the consent text next to the audio checkbox in web/index.html
+MAX_FIX_CHARS = 1000
+
+
+def model_label(model: str) -> str:
+    """The Hub id for the records, never a local path of this host."""
+    return model if model.count('/') == 1 and not model.startswith(('/', '.')) else 'OpenFormosa/blackbear-asr'
+
+
+def wav_bytes(pcm: bytes) -> bytes:
+    buf = io.BytesIO()
+    with wave.open(buf, 'wb') as w:
+        w.setnchannels(1); w.setsampwidth(2); w.setframerate(SAMPLE_RATE); w.writeframes(pcm)
+    return buf.getvalue()
+
+
+class FeedbackSink:
+    """Corrections wait in memory and go to a private Hugging Face dataset, one commit every few seconds.
+
+    Every file is built in memory and handed to huggingface_hub as a BytesIO. With a BytesIO it uploads over plain
+    HTTP; with bytes or a path it would use the Xet protocol, which keeps a cache on the local disk. No IP address or
+    other identifier of the visitor goes into a record; the IP is only used for the hourly limit, in memory.
+    """
+    MAX_PENDING = 64 * 2 ** 20      # bytes waiting for upload (about 30 one-minute recordings)
+
+    def __init__(self, repo: str, token: str, per_hour: int):
+        self.repo, self.token, self.per_hour = repo, token, per_hour
+        self.pending: list[tuple[str, bytes]] = []
+        self.hits: dict[str, deque[float]] = {}
+        self.counts = {'received': 0, 'with_audio': 0, 'uploaded': 0, 'upload_errors': 0}
+
+    def admit(self, ip: str, size: int) -> str | None:
+        now = time.time()
+        hits = self.hits.setdefault(ip, deque())
+        while hits and now - hits[0] > 3600:
+            hits.popleft()
+        if len(hits) >= self.per_hour:
+            return '這一小時送出的修正太多了，請稍後再來。'
+        if sum(len(d) for _, d in self.pending) + size > self.MAX_PENDING:
+            return '現在送修正的人太多，請過幾分鐘再試。'
+        return None
+
+    def add(self, ip: str, files: list[tuple[str, bytes]], with_audio: bool):
+        self.hits.setdefault(ip, deque()).append(time.time())
+        self.pending.extend(files)
+        self.counts['received'] += 1; self.counts['with_audio'] += with_audio
+
+    async def run(self, every: float):
+        while True:
+            await asyncio.sleep(every)
+            await self.flush()
+
+    async def flush(self):
+        if not self.pending:
+            return
+        batch, self.pending = self.pending, []
+        try:
+            await asyncio.to_thread(self._commit, batch)
+            self.counts['uploaded'] += sum(p.endswith('.json') for p, _ in batch)
+        except Exception as e:      # keep them and try again next round; the log gets no content
+            self.counts['upload_errors'] += 1
+            self.pending[:0] = batch
+            print(f'feedback upload failed: {type(e).__name__}; {len(batch)} files kept for the next try', flush=True)
+
+    def _commit(self, batch: list[tuple[str, bytes]]):
+        import logging
+        from huggingface_hub import CommitOperationAdd, HfApi
+        logging.getLogger('huggingface_hub').setLevel(logging.ERROR)   # it warns that BytesIO skips Xet: that is the point
+        n = sum(p.endswith('.json') for p, _ in batch)
+        HfApi(token=self.token).create_commit(
+            repo_id=self.repo, repo_type='dataset', commit_message=f'Add {n} correction(s) from the online demo',
+            operations=[CommitOperationAdd(path_in_repo=p, path_or_fileobj=io.BytesIO(d)) for p, d in batch])
+
+
 # ---------------------------------------------------------------------------------------------- HTTP
 engine = Engine(S)
+feedback = FeedbackSink(S.feedback_repo, S.feedback_token, S.feedback_per_hour) if S.feedback_repo and S.feedback_token else None
 app = FastAPI(title='BlackBear-ASR demo', docs_url=None, redoc_url=None, openapi_url=None)
 app.add_middleware(CORSMiddleware, allow_origins=S.allowed_origins, allow_methods=['GET', 'POST'], allow_headers=['*'])
 
@@ -319,10 +405,17 @@ MAX_BODY = 4 + MAX_META + MAX_PCM
 async def _startup():
     engine.start(asyncio.get_running_loop())
     asyncio.create_task(engine.watchdog())
+    if feedback is not None:
+        asyncio.create_task(feedback.run(S.feedback_flush))
 
 
 @app.on_event('shutdown')
 async def _shutdown():
+    if feedback is not None:        # keep.sh waits 10 s before it kills us
+        try:
+            await asyncio.wait_for(feedback.flush(), 8)
+        except Exception:
+            pass
     engine.stop()
 
 
@@ -363,7 +456,8 @@ async def verify_turnstile(token: str, ip: str) -> bool:
 
 @app.get('/api/config')
 async def config():
-    return {'turnstileSiteKey': S.turnstile_sitekey, 'maxSeconds': S.max_seconds, 'gaId': S.ga_id}
+    return {'turnstileSiteKey': S.turnstile_sitekey, 'maxSeconds': S.max_seconds, 'gaId': S.ga_id,
+            'feedback': feedback is not None}
 
 
 @app.get('/api/status')
@@ -392,14 +486,8 @@ async def read_body(request: Request, limit: int) -> bytearray:
     return buf
 
 
-@app.post('/api/jobs')
-async def create_job(request: Request):
-    """Body: 4-byte little-endian length N, N bytes of UTF-8 JSON settings, then 16 kHz mono int16 PCM.
-
-    Settings: mode (transcribe | ask), language (zh | nan | auto), hotwords, question, turnstile.
-    """
-    ip = client_ip(request.headers, request.client.host if request.client else '?')
-    body = await read_body(request, MAX_BODY)
+def split_body(body: bytearray) -> tuple[dict, bytes]:
+    """4-byte little-endian length N, N bytes of UTF-8 JSON, then 16 kHz mono int16 PCM (may be empty)."""
     n = int.from_bytes(body[:4], 'little') if len(body) >= 4 else -1
     if not 0 < n <= MAX_META or 4 + n > len(body):
         raise HTTPException(400, '參數不正確。')
@@ -408,7 +496,15 @@ async def create_job(request: Request):
         assert isinstance(meta, dict)
     except Exception:
         raise HTTPException(400, '參數不正確。')
-    pcm = bytes(memoryview(body)[4 + n:])
+    return meta, bytes(memoryview(body)[4 + n:])
+
+
+@app.post('/api/jobs')
+async def create_job(request: Request):
+    """Body: see split_body. Settings: mode (transcribe | ask), language (zh | nan | auto), hotwords, question, turnstile."""
+    ip = client_ip(request.headers, request.client.host if request.client else '?')
+    body = await read_body(request, MAX_BODY)
+    meta, pcm = split_body(body)
     del body
     mode, language = str(meta.get('mode', 'transcribe')), str(meta.get('language', 'auto'))
     if mode not in MODES or language not in LANGUAGES:
@@ -433,7 +529,8 @@ async def create_job(request: Request):
         raise HTTPException(429, reason)
     if not await verify_turnstile(str(meta.get('turnstile', '')), ip):
         raise HTTPException(403, '安全驗證沒有通過，請重新整理頁面再試。')
-    job = Job(id=secrets.token_urlsafe(12), ip=ip, mode=mode, pcm=pcm, params=params, seconds=seconds)
+    job = Job(id=secrets.token_urlsafe(12), ip=ip, mode=mode, pcm=pcm, params=params, seconds=seconds,
+              pcm_sha=hashlib.sha256(pcm).digest())
     engine.submit(job)
     return engine.snapshot(job)
 
@@ -450,6 +547,55 @@ async def get_job(job_id: str):
 async def cancel_job(job_id: str):
     engine.cancel(job_id)
     return {'ok': True}
+
+
+@app.post('/api/feedback')
+async def create_feedback(request: Request):
+    """A visitor's correction of a transcript. Body: see split_body. JSON: job (id), text (the right words),
+    audio (true only when the visitor ticked the box to share the recording; then the same PCM follows)."""
+    if feedback is None:
+        raise HTTPException(404, '這個功能還沒開放。')
+    ip = client_ip(request.headers, request.client.host if request.client else '?')
+    body = await read_body(request, MAX_BODY)
+    meta, pcm = split_body(body)
+    del body
+    job = engine.jobs.get(str(meta.get('job', '')))
+    if job is None or job.status != 'done' or job.mode != 'transcribe':
+        raise HTTPException(404, '這筆結果已經過期（只保留 10 分鐘），請再錄一次。')
+    if job.feedback:
+        raise HTTPException(409, '這段已經送過修正了，謝謝你。')
+    text = str(meta.get('text', '')).strip()
+    if not text:
+        raise HTTPException(400, '請輸入正確的文字。')
+    if len(text) > MAX_FIX_CHARS:
+        raise HTTPException(400, f'文字太長了，最多 {MAX_FIX_CHARS} 字。')
+    if text == (job.result or '').strip():
+        raise HTTPException(400, '文字跟辨識結果一樣，改好再送出。')
+    with_audio = meta.get('audio') is True
+    if with_audio != bool(pcm):
+        raise HTTPException(400, '參數不正確。')
+    if with_audio and hashlib.sha256(pcm).digest() != job.pcm_sha:
+        raise HTTPException(400, '錄音和這筆結果對不上。請取消勾選錄音再送一次。')
+    wav = wav_bytes(pcm) if with_audio else b''
+    del pcm
+    reason = feedback.admit(ip, len(wav))
+    if reason:
+        raise HTTPException(429, reason)
+    h = secrets.token_hex(4).upper(); code = f'{h[:4]}-{h[4:]}'     # visitors quote it to withdraw a correction
+    folder = time.strftime('data/%Y-%m', time.gmtime())
+    record = {
+        'id': code, 'time': time.strftime('%Y-%m-%dT%H:%MZ', time.gmtime()), 'model': model_label(S.model),
+        'language': job.params.get('language'), 'hotwords': job.params.get('hotwords', []),
+        'model_text': job.result, 'corrected_text': text,
+        'audio': f'{code}.wav' if with_audio else None, 'audio_seconds': round(job.seconds, 2) if with_audio else None,
+        'consent': CONSENT_VERSION if with_audio else None,
+    }
+    files = [(f'{folder}/{code}.json', json.dumps(record, ensure_ascii=False, indent=1).encode())]
+    if with_audio:
+        files.append((f'{folder}/{code}.wav', wav))
+    feedback.add(ip, files, with_audio)
+    job.feedback = code
+    return {'code': code}
 
 
 @app.websocket('/api/jobs/{job_id}/ws')
@@ -510,6 +656,10 @@ async def metrics():
     rows = [('workers_ready', st['ready']), ('jobs_waiting', st['waiting']), ('jobs_running', st['running']),
             ('jobs_done_total', c['done']), ('jobs_failed_total', c['error']),
             ('audio_seconds_total', round(c['audio_seconds'], 1)), ('seconds_per_job', round(engine.sec_per_job, 2))]
+    if feedback is not None:
+        f = feedback.counts
+        rows += [('corrections_total', f['received']), ('corrections_with_audio_total', f['with_audio']),
+                 ('corrections_uploaded_total', f['uploaded']), ('correction_upload_errors_total', f['upload_errors'])]
     return Response(''.join(f'blackbear_demo_{k} {v}\n' for k, v in rows), media_type='text/plain; version=0.0.4')
 
 

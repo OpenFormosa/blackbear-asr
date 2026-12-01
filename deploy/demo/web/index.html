@@ -50,7 +50,7 @@ h1 small{display:block;font-size:13px;font-weight:400;color:var(--muted)}
 .seg button{min-height:44px;border:0;border-radius:9px;background:none;color:var(--prose);font:inherit;font-size:15px;cursor:pointer}
 .seg button[aria-pressed=true]{background:var(--card);color:var(--ink);font-weight:600;box-shadow:0 1px 2px rgba(0,0,0,.12)}
 .hint{font-size:13px;color:var(--muted);margin:8px 2px 0}
-input[type=text]{width:100%;min-height:48px;padding:10px 12px;border-radius:12px;border:1px solid var(--line);background:var(--paper);color:var(--ink);font:inherit;font-size:16px}
+input[type=text],textarea{width:100%;min-height:48px;padding:10px 12px;border-radius:12px;border:1px solid var(--line);background:var(--paper);color:var(--ink);font:inherit;font-size:16px}
 details summary{cursor:pointer;color:var(--prose);font-size:15px;padding:6px 0;list-style-position:inside}
 .ask{display:none;margin-top:12px}
 .ask.show{display:block}
@@ -72,6 +72,11 @@ details summary{cursor:pointer;color:var(--prose);font-size:15px;padding:6px 0;l
 .actions{display:flex;gap:8px;flex-wrap:wrap}
 .actions button,.actions a{min-height:44px;padding:0 14px;border-radius:12px;border:1px solid var(--line);background:var(--paper);color:var(--ink);font:inherit;font-size:15px;cursor:pointer;display:inline-flex;align-items:center;text-decoration:none}
 .err{color:var(--red);font-size:15px;margin:8px 0 0;min-height:0}
+textarea{resize:vertical;line-height:1.6;display:block}
+.fix{margin-top:16px;padding-top:16px;border-top:1px solid var(--line)}
+.check{display:flex;gap:10px;align-items:flex-start;margin:12px 0 0;font-size:15px;color:var(--prose);cursor:pointer}
+.check input{width:20px;height:20px;margin:2px 0 0;flex:none;accent-color:var(--red)}
+.thanks{margin:12px 0 0;color:var(--ok);font-size:15px}
 #ts{display:flex;justify-content:center;margin-top:8px}
 #tshint{text-align:center;margin:8px 0 0}
 footer{font-size:13px;color:var(--muted);margin-top:20px;line-height:1.7}
@@ -148,12 +153,23 @@ footer a{color:var(--prose)}
     <div class="actions">
       <button type="button" id="copy">複製文字</button>
       <button type="button" id="again">再試一段</button>
+      <button type="button" id="fixbtn" hidden>結果不對？幫忙修正</button>
       <a id="report" href="https://github.com/OpenFormosa/blackbear-asr/issues/2" target="_blank" rel="noopener">回報聽錯的地方</a>
     </div>
+    <form class="fix" id="fix" hidden>
+      <label class="label" for="fixtext">正確的文字是</label>
+      <textarea id="fixtext" rows="3" maxlength="1000"></textarea>
+      <p class="hint">會送出：原本的辨識結果、你改好的文字、語言和專有名詞設定。不記錄 IP。請先刪掉電話、地址這類個資。</p>
+      <label class="check"><input type="checkbox" id="fixaudio"><span>也附上這段錄音，讓模型學得更快</span></label>
+      <p class="hint">勾選代表這是你的聲音，或錄音裡說話的人都同意提供。錄音只用來訓練和評估 BlackBear-ASR，不會公開原始音檔。不勾選就只送文字。</p>
+      <div class="actions" style="margin-top:12px"><button type="submit" id="fixsend">送出修正</button><button type="button" id="fixcancel">取消</button></div>
+      <p class="err" id="fixerr" role="alert"></p>
+    </form>
+    <p class="thanks" id="fixdone" hidden></p>
   </section>
 
   <footer>
-    錄音只放在伺服器記憶體裡辨識，不會存成檔案，交給模型後就丟掉。辨識結果會在記憶體多留 10 分鐘，讓你切到別的 App 回來還看得到，之後自動刪除。請不要上傳別人的私人對話。<br>
+    錄音只放在伺服器記憶體裡辨識，不會存成檔案，交給模型後就丟掉。辨識結果會在記憶體多留 10 分鐘，讓你切到別的 App 回來還看得到，之後自動刪除。<span id="fixnote" hidden>只有你送出修正時，修正的文字才會保存；勾選附上錄音，那段錄音才會一起保存，用來改進模型。想撤回，把回報代碼寄到 hello@openformosa.com。</span>請不要上傳別人的私人對話。<br>
     BlackBear-ASR 由 <a href="https://openformosa.com/" target="_blank" rel="noopener">OpenFormosa</a> 社群開發，模型與程式碼採 Apache 2.0：
     <a href="https://github.com/OpenFormosa/blackbear-asr" target="_blank" rel="noopener">GitHub</a> ·
     <a href="https://huggingface.co/OpenFormosa/blackbear-asr" target="_blank" rel="noopener">Hugging Face</a> ·
@@ -172,10 +188,11 @@ footer a{color:var(--prose)}
   const WS = (API || location.origin).replace(/^http/, 'ws');
   const $ = id => document.getElementById(id);
   const RATE = 16000;
-  let cfg = {maxSeconds: 60, turnstileSiteKey: '', gaId: ''};
+  let cfg = {maxSeconds: 60, turnstileSiteKey: '', gaId: '', feedback: false};
   let pcm = null, seconds = 0, rec = null, stream = null, chunks = [], t0 = 0, tick = null, job = null, ws = null, poll = null, tsId = null, tsToken = '';
   const tsWaiters = [];
   const state = {lang: 'auto', mode: 'transcribe'};
+  let sent = null;   // what the last job was made of ({id, mode, pcm}), for a correction of its result
 
   // ------------------------------------------------ analytics (only when the server sets BB_GA_ID)
   function track(name, params) { try { if (window.gtag) window.gtag('event', name, Object.assign({model_name: 'blackbear-asr', demo_host: location.hostname}, params || {})); } catch (e) {} }
@@ -190,6 +207,7 @@ footer a{color:var(--prose)}
   async function init() {
     try { cfg = Object.assign(cfg, await (await fetch(API + '/api/config')).json()); } catch (e) {}
     $('maxs').textContent = Math.round(cfg.maxSeconds);
+    $('fixnote').hidden = !cfg.feedback;
     loadGA(cfg.gaId);
     if (cfg.turnstileSiteKey) {
       // Pre-clearance: solving the widget also gives this browser a Cloudflare clearance cookie, so the WAF rule on
@@ -310,11 +328,8 @@ footer a{color:var(--prose)}
     $('status').scrollIntoView({behavior: 'smooth', block: 'center'});
     // One raw body, read by the server straight into memory: 4-byte length, JSON settings, then the 16 kHz PCM.
     const settings = {mode: state.mode, language: state.lang, hotwords: $('hotwords').value, question: $('question').value};
-    const payload = token => {
-      const meta = new TextEncoder().encode(JSON.stringify(Object.assign({turnstile: token}, settings)));
-      const head = new Uint8Array(4); new DataView(head.buffer).setUint32(0, meta.length, true);
-      return new Blob([head, meta, pcm.buffer], {type: 'application/octet-stream'});
-    };
+    const audio = pcm;
+    const payload = token => frame(Object.assign({turnstile: token}, settings), audio);
     track('demo_submit', {mode: state.mode, language: state.lang, audio_seconds: Math.round(seconds), has_hotwords: !!$('hotwords').value.trim()});
     let r;
     try {
@@ -331,7 +346,13 @@ footer a{color:var(--prose)}
     const body = await r.json().catch(() => ({}));
     if (r.status === 403 && r.headers.get('cf-mitigated') === 'challenge') { track('demo_rejected', {status_code: 403}); return fail('沒有通過機器人驗證。請完成畫面上的驗證，或重新整理頁面再試。'); }
     if (!r.ok) { track('demo_rejected', {status_code: r.status}); return fail(body.detail || '送出失敗，請再試一次。'); }
+    sent = {id: body.id, mode: settings.mode, pcm: audio};
     job = body; render(job); follow(job.id);
+  }
+  function frame(meta, audio) {
+    const m = new TextEncoder().encode(JSON.stringify(meta));
+    const head = new Uint8Array(4); new DataView(head.buffer).setUint32(0, m.length, true);
+    return new Blob(audio ? [head, m, audio.buffer] : [head, m], {type: 'application/octet-stream'});
   }
   // Wait (up to ms) for the Turnstile widget to be solved; resolves '' when there is no widget or it times out.
   function humanCheck(ms) {
@@ -368,6 +389,9 @@ footer a{color:var(--prose)}
     } else if (m.status === 'done') {
       show('result'); $('restitle').textContent = state.mode === 'ask' ? '回答' : '辨識結果';
       $('restext').textContent = m.text || '（沒有聽到說話聲）';
+      const canFix = cfg.feedback && sent && sent.id === m.id && sent.mode === 'transcribe';
+      $('fixbtn').hidden = !canFix; $('report').hidden = canFix; $('fix').hidden = true; $('fixdone').hidden = true;
+      $('fixtext').value = m.text || ''; $('fixaudio').checked = false; $('fixerr').textContent = '';
       track('demo_result', {mode: state.mode, language: state.lang, latency_seconds: m.seconds});
       if (navigator.vibrate) navigator.vibrate(15);
       $('result').scrollIntoView({behavior: 'smooth', block: 'start'});
@@ -380,6 +404,27 @@ footer a{color:var(--prose)}
   $('cancel').onclick = () => { if (ws && ws.readyState === 1) ws.send('cancel'); else if (job && job.id) fetch(API + '/api/jobs/' + job.id + '/cancel', {method: 'POST'}); job = {status: 'cancelled'}; hide(); updateGo(); track('demo_cancel'); };
   $('copy').onclick = async () => { try { await navigator.clipboard.writeText($('restext').textContent); $('copy').textContent = '已複製'; setTimeout(() => $('copy').textContent = '複製文字', 1500); track('demo_copy'); } catch (e) {} };
   $('again').onclick = () => { $('result').classList.remove('show'); $('clear').click(); window.scrollTo({top: 0, behavior: 'smooth'}); };
+  // ------------------------------------------------ corrections: the right text, and the recording only if the visitor ticks the box
+  $('fixbtn').onclick = () => { $('fix').hidden = false; $('fixbtn').hidden = true; $('fixtext').focus(); track('demo_fix_open'); };
+  $('fixcancel').onclick = () => { $('fix').hidden = true; $('fixbtn').hidden = false; };
+  $('fix').onsubmit = async e => {
+    e.preventDefault();
+    const text = $('fixtext').value.trim(), withAudio = $('fixaudio').checked;
+    if (!text) { $('fixerr').textContent = '請輸入正確的文字。'; return; }
+    if (text === $('restext').textContent.trim()) { $('fixerr').textContent = '文字跟辨識結果一樣，改好再送出。'; return; }
+    $('fixsend').disabled = true; $('fixerr').textContent = '';
+    try {
+      const r = await fetch(API + '/api/feedback', {method: 'POST', headers: {'Content-Type': 'application/octet-stream'},
+        body: frame({job: sent.id, text, audio: withAudio}, withAudio ? sent.pcm : null)});
+      const b = await r.json().catch(() => ({}));
+      if (!r.ok) { $('fixerr').textContent = b.detail || '送出失敗，請再試一次。'; track('demo_fix_rejected', {status_code: r.status}); return; }
+      $('fix').hidden = true;
+      $('fixdone').textContent = '謝謝你！已收到修正，回報代碼 ' + b.code + '。想撤回的話，把代碼寄到 hello@openformosa.com。';
+      $('fixdone').hidden = false;
+      track('demo_fix_sent', {with_audio: withAudio, language: state.lang});
+    } catch (err) { $('fixerr').textContent = '連不上伺服器，請檢查網路後再試。'; }
+    finally { $('fixsend').disabled = false; }
+  };
   document.addEventListener('visibilitychange', () => { if (!document.hidden && job && job.id && ['queued', 'running'].includes(job.status) && !ws) startPoll(job.id); });
   init();
 })();
