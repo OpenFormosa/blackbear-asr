@@ -84,7 +84,12 @@ python scripts/bench_mlx.py a.wav b.wav c.wav     # 用你自己的錄音重跑
 第 1–4 節只換了解碼器，聲學編碼器仍在 PyTorch 的 MPS 上跑。MPS 有一個問題：**每遇到一種沒看過的音訊長度，就多保留一份 GPU 記憶體，而且不會釋放**（`torch.mps.empty_cache()` 也收不回來）。
 一次只轉寫幾個檔案的指令列不受影響；但長時間常駐的程式（例如伺服器，每段錄音長度都不同）會一路長大。下面是隨機長度（1.5～27 秒）連續辨識 120 次的實測：每次多約 100 MB，120 次後程序從 6.6 GB 長到 20.7 GB。
 
-`encoder="mlx"` 把編碼器也搬到 MLX，這條路徑完全不碰 PyTorch MPS：
+MPS 遇到沒看過的長度時也明顯變慢。實際使用時每段錄音的長度幾乎都不同，正好是這種情況。
+
+`encoder="mlx"` 把編碼器也搬到 MLX，這條路徑完全不碰 PyTorch MPS，帶來兩個好處（實測數字見下方「實測」）：
+
+- **記憶體不再增長：** 同樣連續辨識 120 次，維持在約 4 GB（MPS 編碼器長到 20.7 GB）。
+- **新長度時更快：** 編碼器 160 → 34 ms（約 4.7 倍），`transcribe()` 整體 667 → 432 ms（約 1.5 倍）。同一長度重複出現時兩者差不多（27 秒固定長度時 MLX 略慢，64 對 61 ms）。
 
 ```python
 asr = BlackBearASR.from_pretrained("OpenFormosa/blackbear-asr", decoder="mlx", encoder="mlx")
