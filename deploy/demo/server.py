@@ -339,9 +339,9 @@ def wav_bytes(pcm: bytes) -> bytes:
 class FeedbackSink:
     """Corrections wait in memory and go to a private Hugging Face dataset, one commit every few seconds.
 
-    Every file is built in memory and handed to huggingface_hub as a BytesIO. With a BytesIO it uploads over plain
-    HTTP; with bytes or a path it would use the Xet protocol, which keeps a cache on the local disk. No IP address or
-    other identifier of the visitor goes into a record; the IP is only used for the hourly limit, in memory.
+    Every file is built in memory; feedback_store.commit() uploads it from memory, and only as an LFS object, so a
+    withdrawal can delete it for good. No IP address or other identifier of the visitor goes into a record; the IP is
+    only used for the hourly limit, in memory.
     """
     MAX_PENDING = 64 * 2 ** 20      # bytes waiting for upload (about 30 one-minute recordings)
 
@@ -385,13 +385,9 @@ class FeedbackSink:
             print(f'feedback upload failed: {type(e).__name__}; {len(batch)} files kept for the next try', flush=True)
 
     def _commit(self, batch: list[tuple[str, bytes]]):
-        import logging
-        from huggingface_hub import CommitOperationAdd, HfApi
-        logging.getLogger('huggingface_hub').setLevel(logging.ERROR)   # it warns that BytesIO skips Xet: that is the point
+        import feedback_store
         n = sum(p.endswith('.json') for p, _ in batch)
-        HfApi(token=self.token).create_commit(
-            repo_id=self.repo, repo_type='dataset', commit_message=f'Add {n} correction(s) from the online demo',
-            operations=[CommitOperationAdd(path_in_repo=p, path_or_fileobj=io.BytesIO(d)) for p, d in batch])
+        feedback_store.commit(self.repo, self.token, batch, f'Add {n} correction(s) from the online demo')
 
 
 # ---------------------------------------------------------------------------------------------- HTTP

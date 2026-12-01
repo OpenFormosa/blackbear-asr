@@ -103,6 +103,7 @@
 - **錄音照樣用完即丟。** 伺服器辨識完就不留錄音。使用者勾選附上錄音時，由瀏覽器把同一段錄音再送一次。伺服器在收件時記下錄音的指紋（SHA-256，只放記憶體），比對相同才收，所以不能拿別段錄音配這筆結果。
 - **防濫用。** 只收「轉成文字」的結果，10 分鐘內、每筆結果一次，同一 IP 每小時 20 次（`BB_FEEDBACK_PER_HOUR`）。要知道工作編號才能送，而編號只有送件的瀏覽器知道。
 - **主機上不落地。** 修正先放記憶體，每 30 秒（`BB_FEEDBACK_FLUSH`）合成一個 commit，傳到私有的 Hugging Face 資料集。檔案都在記憶體裡組好，以 `BytesIO` 交給 `huggingface_hub`，它就走一般 HTTP 上傳；如果給 bytes 或路徑，它會改走 Xet，而 Xet 會在本機留快取。上傳失敗就留在記憶體下次再試（最多 64 MB）。`tests/no_disk_writes.py --with-correction` 會驗證這一段也不寫檔。
+- **每個檔案都存成 LFS 物件，撤回才刪得乾淨。** Hub 可以永久刪除 LFS 物件，刪掉後所有舊 commit 都拿不到內容。一般的 git 檔案做不到：清掉歷史之後，Hub 仍會用舊 commit 編號提供它，直到 Hub 自己回收，我們無法觸發。12/1 實測過兩種情況。所以資料集的 `.gitattributes` 要有 `data/** filter=lfs diff=lfs merge=lfs -text`。上傳前，`feedback_store.py` 會先問 Hub 每個檔案會怎麼存；只要有一筆會變成一般 git 檔案，整批都不上傳，留在記憶體並記一次上傳錯誤。
 - **只存使用者確認過的文字。** 不存模型原本的辨識結果，也不存專有名詞。原因：使用者在修正欄刪掉的電話號碼，仍然會留在原本的辨識結果裡；專有名詞也常是人名。紀錄裡也沒有 IP。每筆修正存成 `data/年-月/代碼.json`，附錄音時多一個同名 `.wav`（16 kHz 單聲道）。錄音會原樣保存，裡面說到的內容也在內，勾選處有寫明。
 
 | 欄位 | 內容 |
@@ -114,13 +115,13 @@
 | `corrected_text` | 使用者改好、確認送出的文字 |
 | `audio`、`audio_seconds`、`consent` | 錄音檔名、長度、同意文字的版本；沒附錄音時都是 `null` |
 
-**撤回**：使用者把代碼寄到 hello@openformosa.com。在有資料集寫入權限的電腦上執行 `python deploy/demo/withdraw.py 代碼 --yes`。只刪檔案不夠：舊的 commit 還留著文字，錄音的儲存物件也還能用舊版本下載。所以腳本會刪檔、永久刪除錄音的儲存物件、清掉 git 歷史，最後檢查現在的檔案、每個 commit、儲存物件和撤回前的版本都拿不到這兩個檔案，有一項沒過就回報 FAIL。
+**撤回**：使用者把代碼寄到 hello@openformosa.com。在有資料集寫入權限的電腦上執行 `python deploy/demo/withdraw.py 代碼 --yes`。只刪檔案不夠：舊的 commit 還留著這兩個檔案。所以腳本會刪檔、永久刪除它們的 LFS 物件、清掉 git 歷史，最後檢查現在的檔案、每個 commit、儲存物件都沒有它們，而且撤回前的版本實際下載不到內容（只問檔案資訊不算，Hub 刪掉內容後仍會回答大小和雜湊）。有一項沒過，或有檔案不是 LFS 物件，就回報 FAIL。
 
 **設定**（一次）：
 
-1. 在 Hugging Face 建立**私有**資料集 `OpenFormosa/blackbear-asr-feedback`，把 `feedback-dataset-card.md` 放成它的 README。
+1. 在 Hugging Face 建立**私有**資料集 `OpenFormosa/blackbear-asr-feedback`，把 `feedback-dataset-card.md` 放成它的 README，並在 `.gitattributes` 加一行 `data/** filter=lfs diff=lfs merge=lfs -text`。
 2. 建立 fine-grained token，只給這個資料集寫入權限，其他全部不勾。
-3. 用測試資料驗證撤回：上傳一筆假的修正（含錄音），用 `withdraw.py` 撤回，要看到 PASS。
+3. 用測試資料驗證撤回：在有寫入權限的電腦上執行 `python deploy/demo/tests/withdraw_roundtrip.py --yes`。它用伺服器同一段程式上傳兩筆假的修正（一筆含錄音），確認都存成 LFS，撤回第一筆、確認第二筆沒被動到，再撤回第二筆。最後要看到 PASS。
 4. 主機上：在 `/etc/blackbear-demo.env` 加 `BB_FEEDBACK_REPO=OpenFormosa/blackbear-asr-feedback`，用下面的指令貼上 token（畫面不顯示、不進 shell 歷史）：
    ```bash
    ssh -t 使用者@主機 sudo bash /opt/blackbear-demo/src/deploy/demo/set-secret.sh BB_FEEDBACK_TOKEN

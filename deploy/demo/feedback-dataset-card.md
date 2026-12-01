@@ -55,4 +55,6 @@ task_categories:
 python deploy/demo/withdraw.py 5842-C55B --yes     # 程式在 OpenFormosa/blackbear-asr
 ```
 
-它會刪掉文字與錄音、永久刪除錄音的儲存物件、清掉 git 歷史，再檢查現在的檔案、每個 commit、儲存物件和撤回前的版本都拿不到。看到 PASS 才回信告知使用者已刪除。
+它會刪掉文字與錄音、永久刪除它們的 LFS 物件、清掉 git 歷史，再檢查現在的檔案、每個 commit、儲存物件和撤回前的版本都拿不到。看到 PASS 才回信告知使用者已刪除。
+
+**不要刪掉 `.gitattributes` 裡的 `data/** filter=lfs diff=lfs merge=lfs -text`。** 這條規則讓每筆紀錄都存成 LFS 物件，撤回時才能永久刪除；一般的 git 檔案在清掉歷史後，仍能用舊 commit 編號讀到。少了這條規則，線上試用會拒絕上傳。

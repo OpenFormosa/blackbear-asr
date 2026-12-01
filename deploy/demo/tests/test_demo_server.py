@@ -117,6 +117,10 @@ async def fix(c, job_id, text, audio=b'', ip='10.9.0.1', claim_audio=None):
                         headers={'CF-Connecting-IP': ip, 'Content-Type': 'application/octet-stream'})
 
 
+async def metric(c, name: str) -> float:
+    return next(float(x.split()[1]) for x in (await c.get(URL + '/metrics')).text.splitlines() if x.startswith(name + ' '))
+
+
 async def hub_files(c, want: int, timeout=20) -> dict:
     import base64
     for _ in range(timeout * 5):
@@ -167,6 +171,8 @@ def test_corrections_reach_the_dataset_without_visitor_ip():
             wav = next(d for p, d in files.items() if p.endswith(jb['audio']))
             with wave.open(io.BytesIO(wav)) as w:
                 assert w.getframerate() == 16000 and w.readframes(w.getnframes()) == pcm(3.)
+            lfs = set((await c.get(HUB + '/_mock/files')).json()['lfs'])
+            assert {p for p in files if ja['id'] in p or jb['id'] in p} <= lfs            # records too, not only audio
     asyncio.run(run())
 
 
@@ -179,9 +185,7 @@ def test_failed_upload_is_tried_again():
             j = await wait_done(c, (await submit(c, '10.9.1.1')).json()['id'])
             assert (await fix(c, j['id'], '重試的修正', ip='10.9.1.1')).status_code == 200
             await hub_files(c, before + 1)
-            m = (await c.get(URL + '/metrics')).text
-            errors = next(int(x.split()[1]) for x in m.splitlines() if x.startswith('blackbear_demo_correction_upload_errors_total'))
-            assert errors >= 1
+            assert await metric(c, 'blackbear_demo_correction_upload_errors_total') >= 1
     asyncio.run(run())
 
 
@@ -201,4 +205,36 @@ def test_only_the_confirmed_text_is_stored():
             assert mine and all(b'0912345678' not in d and '王小明'.encode() not in d for d in mine.values())
             rec = json.loads(next(iter(mine.values())))
             assert rec['corrected_text'] == '請打給我' and 'model_text' not in rec and 'hotwords' not in rec
+    asyncio.run(run())
+
+
+@needs_hub
+def test_nothing_is_uploaded_unless_records_are_stored_as_lfs():
+    """Only an LFS object can be deleted for good when someone withdraws. If the dataset would keep a record as a
+    regular git file (say its .gitattributes lost the data/** rule), nothing of the batch may leave the server, not
+    even the recording. The corrections wait in memory and go up once the rule is back."""
+    dataset_rules = b'*.wav filter=lfs diff=lfs merge=lfs -text\ndata/** filter=lfs diff=lfs merge=lfs -text\n'
+
+    async def run():
+        async with httpx.AsyncClient(timeout=30) as c:
+            j = await wait_done(c, (await submit(c, '10.9.3.1', seconds=2.)).json()['id'])
+            errors = await metric(c, 'blackbear_demo_correction_upload_errors_total')
+            await c.post(HUB + '/_mock/gitattributes', content=b'*.wav filter=lfs diff=lfs merge=lfs -text\n')
+            try:
+                hub = (await c.get(HUB + '/_mock/files')).json()
+                r = await fix(c, j['id'], '要存成 LFS 的修正', audio=pcm(2.), ip='10.9.3.1')
+                assert r.status_code == 200, r.text
+                for _ in range(100):                                    # the server flushes every second in tests
+                    if await metric(c, 'blackbear_demo_correction_upload_errors_total') > errors:
+                        break
+                    await asyncio.sleep(.2)
+                else:
+                    raise TimeoutError('no upload was tried')
+                now = (await c.get(HUB + '/_mock/files')).json()
+                assert now['commits'] == hub['commits'] and now['lfs_objects'] == hub['lfs_objects']   # nothing went up
+            finally:
+                await c.post(HUB + '/_mock/gitattributes', content=dataset_rules)
+            files = await hub_files(c, len(hub['files']) + 2)
+            mine = {p for p in files if r.json()['code'] in p}
+            assert len(mine) == 2 and mine <= set((await c.get(HUB + '/_mock/files')).json()['lfs'])
     asyncio.run(run())
