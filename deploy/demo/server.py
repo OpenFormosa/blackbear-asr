@@ -13,13 +13,19 @@ so the queue, limits and web page can be tested on a machine without a GPU.
 """
 from __future__ import annotations
 
+import os
+import sys
+
+# After start-up the server must not write anything to disk (tests/no_disk_writes.py checks it). Two libraries would:
+sys.dont_write_bytecode = True                          # Python, a .pyc for any module imported later
+os.environ.setdefault('HF_HUB_DISABLE_TELEMETRY', '1')  # huggingface_hub, a cached agent registry in HF_HOME
+
 import asyncio
 import hashlib
 import io
 import json
 import math
 import multiprocessing as mp
-import os
 import queue
 import secrets
 import threading
@@ -34,6 +40,8 @@ from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconn
 from starlette.requests import ClientDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
+
+import feedback_store
 
 SAMPLE_RATE = 16000
 HERE = Path(__file__).resolve().parent
@@ -385,7 +393,6 @@ class FeedbackSink:
             print(f'feedback upload failed: {type(e).__name__}; {len(batch)} files kept for the next try', flush=True)
 
     def _commit(self, batch: list[tuple[str, bytes]]):
-        import feedback_store
         n = sum(p.endswith('.json') for p, _ in batch)
         feedback_store.commit(self.repo, self.token, batch, f'Add {n} correction(s) from the online demo')
 

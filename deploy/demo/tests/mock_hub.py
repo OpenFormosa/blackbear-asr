@@ -52,6 +52,8 @@ class Hub(BaseHTTPRequestHandler):
         return self.rfile.read(int(self.headers.get('Content-Length') or 0))
 
     def do_GET(self):
+        if self.path == '/api/agent-harnesses':      # the real Hub serves this; huggingface_hub caches it in HF_HOME
+            return self._json({'standardEnvVars': ['AI_AGENT', 'AGENT'], 'harnesses': {}})
         if self.path == '/_mock/files':
             return self._json({'commits': STATE['commits'],
                                'files': {p: base64.b64encode(d).decode() for p, d in FILES.items()},
