@@ -19,9 +19,15 @@ def pcm(seconds: float) -> bytes:
     return (np.sin(np.arange(int(seconds * 16000)) / 20) * 3000).astype(np.int16).tobytes()
 
 
-async def submit(c, ip, seconds=3., **form):
-    data = {'mode': 'transcribe', 'language': 'zh', **form}
-    return await c.post(URL + '/api/jobs', files={'audio': ('a.pcm', pcm(seconds))}, data=data, headers={'CF-Connecting-IP': ip})
+def body(audio: bytes, **settings) -> bytes:
+    """The request body the web page sends: 4-byte little-endian length, JSON settings, raw PCM."""
+    meta = json.dumps({'mode': 'transcribe', 'language': 'zh', **settings}).encode()
+    return len(meta).to_bytes(4, 'little') + meta + audio
+
+
+async def submit(c, ip, seconds=3., **settings):
+    return await c.post(URL + '/api/jobs', content=body(pcm(seconds), **settings),
+                        headers={'CF-Connecting-IP': ip, 'Content-Type': 'application/octet-stream'})
 
 
 async def wait_done(c, job_id, timeout=60):
@@ -56,6 +62,10 @@ def test_limits():
             assert (await submit(c, '10.1.0.3', seconds=.1)).status_code == 400
             assert (await submit(c, '10.1.0.4', mode='ask')).status_code == 400      # a question is required
             assert (await submit(c, '10.1.0.5', language='xx')).status_code == 400
+            bad = await c.post(URL + '/api/jobs', content=b'\xff\xff\xff\x7f' + pcm(2), headers={'CF-Connecting-IP': '10.1.0.6'})
+            assert bad.status_code == 400                                 # settings length larger than the body
+            big = await c.post(URL + '/api/jobs', content=body(pcm(1)) + b'\0' * 3_000_000, headers={'CF-Connecting-IP': '10.1.0.7'})
+            assert big.status_code == 413                                 # stopped by the size cap
             await wait_done(c, a.json()['id'])
     asyncio.run(run())
 

@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+"""Check that recordings never reach the disk.
+
+strace watches every process of the demo server while this script sends a 60-second recording in four ways:
+a normal upload, an upload that waits in line and is cancelled, an upload cut off halfway, and an oversized
+upload without a length header. If any server process opens a file for writing during that time, the file is
+listed and the script exits with 1.
+
+    # on the GPU host (needs root for strace):
+    sudo python3 deploy/demo/tests/no_disk_writes.py --pid "$(systemctl show -p MainPID --value blackbear-demo)"
+    # anywhere, against a stub model:
+    python3 deploy/demo/tests/no_disk_writes.py --start
+
+Only the standard library is used, so it runs with the system Python.
+"""
+from __future__ import annotations
+
+import argparse
+import http.client
+import json
+import math
+import os
+import re
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
+import urllib.request
+
+WRITE_FLAGS = ('O_WRONLY', 'O_RDWR', 'O_CREAT', 'O_TMPFILE', 'O_TRUNC', 'O_APPEND')
+IGNORE = ('/dev/', '/proc/', '/sys/', '/run/user/')
+
+
+def pcm(seconds: float) -> bytes:
+    n = int(seconds * 16000)
+    return b''.join(struct.pack('<h', int(3000 * math.sin(i / 20))) for i in range(n))
+
+
+def body(audio: bytes, **settings) -> bytes:
+    meta = json.dumps({'mode': 'transcribe', 'language': 'zh', **settings}).encode()
+    return len(meta).to_bytes(4, 'little') + meta + audio
+
+
+def request(base: str, method: str, path: str, data: bytes | None = None, ip: str = '198.51.100.1') -> tuple[int, dict]:
+    req = urllib.request.Request(base + path, data=data, method=method,
+                                 headers={'CF-Connecting-IP': ip, 'Content-Type': 'application/octet-stream'})
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            code, raw = r.status, r.read()
+    except urllib.error.HTTPError as e:
+        code, raw = e.code, e.read()
+    try:
+        return code, json.loads(raw or b'{}')
+    except ValueError:
+        return code, {'text': raw.decode(errors='replace')}
+
+
+def wait_final(base: str, job_id: str, timeout: float = 300) -> dict:
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        _, j = request(base, 'GET', f'/api/jobs/{job_id}')
+        if j.get('status') in ('done', 'error', 'cancelled'):
+            return j
+        time.sleep(0.5)
+    raise TimeoutError(job_id)
+
+
+def descendants(pid: int) -> list[int]:
+    kids: dict[int, list[int]] = {}
+    for d in os.listdir('/proc'):
+        if d.isdigit():
+            try:
+                ppid = int(open(f'/proc/{d}/stat').read().rsplit(')', 1)[1].split()[1])
+            except (OSError, IndexError, ValueError):
+                continue
+            kids.setdefault(ppid, []).append(int(d))
+    out, todo = [], [pid]
+    while todo:
+        p = todo.pop(); out.append(p); todo += kids.get(p, [])
+    return out
+
+
+def scenarios(base: str, clip: bytes) -> None:
+    lanes = request(base, 'GET', '/api/status')[1].get('workers', 1)
+    run = int(time.time()) % 200
+
+    # 1. a normal 60 s upload, all the way to the result
+    code, j = request(base, 'POST', '/api/jobs', body(clip), ip=f'198.51.100.{run}')
+    assert code == 200, (code, j)
+    print('1. full upload ->', wait_final(base, j['id'])['status'])
+
+    # 2. fill every model process, then queue one more and cancel it while it waits
+    busy = []
+    for k in range(lanes):
+        code, j = request(base, 'POST', '/api/jobs', body(clip), ip=f'198.51.101.{(run + k) % 250}')
+        assert code == 200, (code, j); busy.append(j['id'])
+    code, j = request(base, 'POST', '/api/jobs', body(clip), ip=f'198.51.102.{run}')
+    assert code == 200, (code, j)
+    print('2. queued upload ->', j['status'], 'position', j.get('position'))
+    request(base, 'POST', f'/api/jobs/{j["id"]}/cancel')
+    print('   after cancel  ->', wait_final(base, j['id'])['status'])
+    for b in busy:
+        wait_final(base, b)
+
+    # 3. an upload cut off halfway (the connection drops)
+    u = urllib.parse.urlsplit(base); host, port = u.hostname, u.port or 80
+    data = body(clip)
+    s = socket.create_connection((host, int(port)))
+    s.sendall((f'POST /api/jobs HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/octet-stream\r\n'
+               f'CF-Connecting-IP: 198.51.103.{run}\r\nContent-Length: {len(data)}\r\n\r\n').encode())
+    s.sendall(data[:len(data) // 2]); time.sleep(1); s.close()
+    print('3. cut-off upload -> connection closed halfway')
+
+    # 4. an oversized upload with no length header (chunked): the server must stop reading at its cap
+    c = http.client.HTTPConnection(host, int(port), timeout=30)
+    c.putrequest('POST', '/api/jobs'); c.putheader('Transfer-Encoding', 'chunked')
+    c.putheader('CF-Connecting-IP', f'198.51.104.{run}'); c.endheaders()
+    status = 'connection closed by server'
+    try:
+        for part in [body(clip)] + [b'\0' * 65536] * 40:
+            c.send(b'%x\r\n%s\r\n' % (len(part), part))
+        c.send(b'0\r\n\r\n')
+        status = c.getresponse().status
+    except OSError:
+        pass
+    print('4. oversized chunked upload ->', status)
+    time.sleep(1)
+    assert request(base, 'GET', '/healthz')[0] == 200
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    g = ap.add_mutually_exclusive_group(required=True)
+    g.add_argument('--pid', type=int, help='main PID of a running demo server')
+    g.add_argument('--start', action='store_true', help='start a stub server (BB_FAKE=1) for the check')
+    ap.add_argument('--url', default='http://127.0.0.1:8000')
+    ap.add_argument('--seconds', type=float, default=60.)
+    a = ap.parse_args()
+
+    server = None
+    if a.start:
+        a.url = 'http://127.0.0.1:8799'
+        here = os.path.dirname(os.path.abspath(__file__))
+        server = subprocess.Popen([sys.executable, '-m', 'uvicorn', 'server:app', '--app-dir', os.path.dirname(here),
+                                   '--host', '127.0.0.1', '--port', '8799', '--log-level', 'warning'],
+                                  env={**os.environ, 'BB_FAKE': '1', 'BB_WORKERS': '1', 'BB_TRUST_CF': '1'})
+        for _ in range(60):
+            try:
+                if request(a.url, 'GET', '/api/status')[1].get('ready'):
+                    break
+            except OSError:
+                pass
+            time.sleep(0.5)
+        a.pid = server.pid
+
+    pids = descendants(a.pid)
+    log = tempfile.NamedTemporaryFile(prefix='bb-strace-', suffix='.log', delete=False).name
+    tracer = subprocess.Popen(['strace', '-f', '-qq', '-e', 'trace=open,openat,openat2,creat', '-o', log]
+                              + [x for p in pids for x in ('-p', str(p))], stderr=subprocess.DEVNULL)
+    time.sleep(2)
+    print(f'watching {len(pids)} processes: {pids}')
+    clip = pcm(a.seconds)
+    print(f'test clip: {a.seconds:.0f} s, {len(clip) / 1e6:.2f} MB')
+    try:
+        scenarios(a.url, clip)
+    finally:
+        time.sleep(1)
+        tracer.send_signal(signal.SIGINT); tracer.wait(timeout=10)
+        if server is not None:
+            server.terminate(); server.wait(timeout=10)
+
+    writes = []
+    for line in open(log, errors='replace'):
+        m = re.search(r'(?:open|openat|openat2|creat)\((?:[^,]*, )?"([^"]*)", ([^,)]*)', line)
+        if not m or '= -1' in line:
+            continue
+        path, flags = m.group(1), m.group(2)
+        if (any(f in flags for f in WRITE_FLAGS) or line.split('(')[0].endswith('creat')) and not path.startswith(IGNORE):
+            writes.append(line.strip())
+    os.unlink(log)
+    if writes:
+        print(f'\nFAIL: {len(writes)} file(s) opened for writing:'); print('\n'.join(writes[:20]))
+        return 1
+    print('\nPASS: no server process opened a file for writing')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

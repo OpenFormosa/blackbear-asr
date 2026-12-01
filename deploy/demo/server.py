@@ -27,7 +27,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
-from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from starlette.requests import ClientDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 
@@ -222,7 +223,8 @@ class Engine:
             i = min(self.idle); self.idle.discard(i)
             job.status, job.worker, job.started = 'running', i, time.monotonic()
             self.running[i] = job
-            self.tasks[i].put((job.id, job.mode, job.pcm, job.params))
+            pcm, job.pcm = job.pcm, b''                      # the model process gets the audio; we keep no copy
+            self.tasks[i].put((job.id, job.mode, pcm, job.params))
         self.changes.notify()
 
     def admit(self, ip: str) -> str | None:
@@ -286,7 +288,8 @@ app = FastAPI(title='BlackBear-ASR demo', docs_url=None, redoc_url=None, openapi
 app.add_middleware(CORSMiddleware, allow_origins=S.allowed_origins, allow_methods=['GET', 'POST'], allow_headers=['*'])
 
 MAX_PCM = int(S.max_seconds * SAMPLE_RATE * 2 * 1.02)      # 16-bit mono at 16 kHz, with a little slack
-MAX_BODY = MAX_PCM + 64 * 1024
+MAX_META = 16 * 1024
+MAX_BODY = 4 + MAX_META + MAX_PCM
 
 
 @app.on_event('startup')
@@ -345,14 +348,48 @@ async def status():
     return engine.status()
 
 
+async def read_body(request: Request, limit: int) -> bytearray:
+    """Read the request body into memory and stop as soon as it passes `limit`.
+
+    Why not a multipart form: Starlette spools any uploaded file above 1 MB (about 33 s of audio) to a temporary
+    file on disk. Reading the raw body ourselves keeps every byte in memory, and the size cap is enforced while
+    reading, so an oversized or endless upload never grows past `limit`.
+    """
+    cl = request.headers.get('content-length')
+    if cl is not None and (not cl.isdigit() or int(cl) > limit):
+        raise HTTPException(413, f'一次最多 {int(S.max_seconds)} 秒。')
+    buf = bytearray()
+    try:
+        async for chunk in request.stream():
+            if len(buf) + len(chunk) > limit:
+                raise HTTPException(413, f'一次最多 {int(S.max_seconds)} 秒。')
+            buf += chunk
+    except ClientDisconnect:
+        raise HTTPException(400, '上傳中斷了，請再試一次。')
+    return buf
+
+
 @app.post('/api/jobs')
-async def create_job(request: Request, audio: UploadFile = File(...), mode: str = Form('transcribe'),
-                     language: str = Form('auto'), hotwords: str = Form(''), question: str = Form(''),
-                     turnstile: str = Form('')):
+async def create_job(request: Request):
+    """Body: 4-byte little-endian length N, N bytes of UTF-8 JSON settings, then 16 kHz mono int16 PCM.
+
+    Settings: mode (transcribe | ask), language (zh | nan | auto), hotwords, question, turnstile.
+    """
     ip = client_ip(request.headers, request.client.host if request.client else '?')
+    body = await read_body(request, MAX_BODY)
+    n = int.from_bytes(body[:4], 'little') if len(body) >= 4 else -1
+    if not 0 < n <= MAX_META or 4 + n > len(body):
+        raise HTTPException(400, '參數不正確。')
+    try:
+        meta = json.loads(bytes(body[4:4 + n]).decode('utf-8'))
+        assert isinstance(meta, dict)
+    except Exception:
+        raise HTTPException(400, '參數不正確。')
+    pcm = bytes(memoryview(body)[4 + n:])
+    del body
+    mode, language = str(meta.get('mode', 'transcribe')), str(meta.get('language', 'auto'))
     if mode not in MODES or language not in LANGUAGES:
         raise HTTPException(400, '參數不正確。')
-    pcm = await audio.read(MAX_BODY + 1)
     if len(pcm) > MAX_PCM or len(pcm) % 2:
         raise HTTPException(413, f'一次最多 {int(S.max_seconds)} 秒。')
     seconds = len(pcm) / 2 / SAMPLE_RATE
@@ -360,17 +397,18 @@ async def create_job(request: Request, audio: UploadFile = File(...), mode: str 
         raise HTTPException(400, '聲音太短，請至少錄 1 秒。')
     params: dict = {'language': language}
     if mode == 'ask':
-        question = question.strip()[:100]
+        question = str(meta.get('question', '')).strip()[:100]
         if not question:
             raise HTTPException(400, '請輸入想問的問題。')
         params['question'] = question
+    hotwords = str(meta.get('hotwords', ''))
     words = [w.strip()[:20] for w in hotwords.replace('，', ',').replace('、', ',').split(',') if w.strip()][:10]
     if words:
         params['hotwords'] = words
     reason = engine.admit(ip)
     if reason:
         raise HTTPException(429, reason)
-    if not await verify_turnstile(turnstile, ip):
+    if not await verify_turnstile(str(meta.get('turnstile', '')), ip):
         raise HTTPException(403, '安全驗證沒有通過，請重新整理頁面再試。')
     job = Job(id=secrets.token_urlsafe(12), ip=ip, mode=mode, pcm=pcm, params=params, seconds=seconds)
     engine.submit(job)

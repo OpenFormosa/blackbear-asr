@@ -145,7 +145,7 @@ footer a{color:var(--prose)}
   </section>
 
   <footer>
-    聲音只用在這一次辨識，不會被儲存。請不要上傳別人的私人對話。<br>
+    錄音只放在伺服器記憶體裡辨識，不會存成檔案，交給模型後就丟掉。辨識結果會在記憶體多留 10 分鐘，讓你切到別的 App 回來還看得到，之後自動刪除。請不要上傳別人的私人對話。<br>
     BlackBear-ASR 由 <a href="https://openformosa.com/" target="_blank" rel="noopener">OpenFormosa</a> 社群開發，模型與程式碼採 Apache 2.0：
     <a href="https://github.com/OpenFormosa/blackbear-asr" target="_blank" rel="noopener">GitHub</a> ·
     <a href="https://huggingface.co/OpenFormosa/blackbear-asr" target="_blank" rel="noopener">Hugging Face</a> ·
@@ -300,17 +300,20 @@ footer a{color:var(--prose)}
     if (!pcm) return;
     job = {status: 'sending'}; updateGo(); show('status'); $('stbig').textContent = '送出中⋯'; $('stsmall').textContent = ''; $('cancel').hidden = true;
     $('status').scrollIntoView({behavior: 'smooth', block: 'center'});
-    const fd = new FormData();
-    fd.append('audio', new Blob([pcm.buffer], {type: 'application/octet-stream'}), 'audio.pcm');
-    fd.append('mode', state.mode); fd.append('language', state.lang);
-    fd.append('hotwords', $('hotwords').value); fd.append('question', $('question').value);
+    // One raw body, read by the server straight into memory: 4-byte length, JSON settings, then the 16 kHz PCM.
+    const settings = {mode: state.mode, language: state.lang, hotwords: $('hotwords').value, question: $('question').value};
+    const payload = token => {
+      const meta = new TextEncoder().encode(JSON.stringify(Object.assign({turnstile: token}, settings)));
+      const head = new Uint8Array(4); new DataView(head.buffer).setUint32(0, meta.length, true);
+      return new Blob([head, meta, pcm.buffer], {type: 'application/octet-stream'});
+    };
     track('demo_submit', {mode: state.mode, language: state.lang, audio_seconds: Math.round(seconds), has_hotwords: !!$('hotwords').value.trim()});
     let r;
     try {
       for (let attempt = 0; ; attempt++) {
-        fd.set('turnstile', await humanCheck(attempt ? 60000 : 20000));
+        const token = await humanCheck(attempt ? 60000 : 20000);
         $('stbig').textContent = '送出中⋯';
-        r = await fetch(API + '/api/jobs', {method: 'POST', body: fd});
+        r = await fetch(API + '/api/jobs', {method: 'POST', body: payload(token), headers: {'Content-Type': 'application/octet-stream'}});
         // Cloudflare answers 403 + "cf-mitigated: challenge" when the clearance cookie is missing or expired: solve again, retry once.
         if (r.status === 403 && r.headers.get('cf-mitigated') === 'challenge' && attempt === 0) { resetCheck(); continue; }
         break;

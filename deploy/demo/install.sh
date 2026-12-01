@@ -23,7 +23,7 @@ MISSING=()
 say "system packages"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
-apt-get install -y -qq git curl ca-certificates libsndfile1 >/dev/null
+apt-get install -y -qq git curl ca-certificates libsndfile1 strace >/dev/null
 nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader
 
 say "service user"
@@ -49,7 +49,7 @@ as_app git -C "$APP/src" log -1 --oneline
 say "Python environment"
 [ -x "$APP/venv/bin/python" ] || as_app uv venv -q --python 3.12 "$APP/venv"
 as_app uv pip install -q --python "$APP/venv/bin/python" torch==2.11.0 --index-url https://download.pytorch.org/whl/cu130
-as_app uv pip install -q --python "$APP/venv/bin/python" -e "$APP/src" fastapi "uvicorn[standard]" httpx python-multipart
+as_app uv pip install -q --python "$APP/venv/bin/python" -e "$APP/src" fastapi "uvicorn[standard]" httpx
 as_app "$APP/venv/bin/python" -c "import torch; assert torch.cuda.is_available(), 'CUDA not visible to torch'; print('torch', torch.__version__, torch.cuda.get_device_name(0))"
 
 say "model weights"

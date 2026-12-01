@@ -21,7 +21,8 @@
 - **為什麼是多個模型行程，不是批次推論。** 模型一次解碼一句，單一請求用不滿 GPU。開 3 個行程，三個人可以同時被服務。每個行程峰值約 5.4 GB，24 GB 的卡放得下 3 個。
 - **為什麼在瀏覽器把聲音轉成 16 kHz。** 手機錄音格式很多（iPhone 是 m4a，Android 是 webm）。瀏覽器先解碼、降到 16 kHz 單聲道再上傳，60 秒只有 1.9 MB，伺服器也不用裝 ffmpeg。
 - **為什麼用 WebSocket 推排隊位置。** 使用者看得到「前面還有幾人」。伺服器每 20 秒送一次 ping，因為 Cloudflare 會切斷閒置約 100 秒的 WebSocket。連線斷了，網頁自動改成每 2 秒查一次。
-- **為什麼聲音不落地。** 聲音只放在記憶體，辨識完就丟掉，結果 10 分鐘後刪除。
+- **為什麼錄音不落地，也不用表單上傳。** 瀏覽器把設定和聲音包成一段原始資料送出（4 bytes 長度、JSON 設定、16 kHz PCM），伺服器邊讀邊檢查大小，全部放在記憶體，超過上限就立刻中斷。不用 multipart 表單，是因為 Starlette 會把超過 1 MB（約 33 秒）的上傳檔先寫進暫存檔。錄音交給模型行程後，伺服器這端的副本就丟掉；模型行程辨識完也不留。
+- **辨識結果和錄音分開處理。** 錄音用完即丟。辨識結果（和使用者輸入的問題）在記憶體多留 10 分鐘，讓人切到別的 App 回來還看得到，之後自動刪除。限流用的 IP 計數在記憶體留 1 小時。服務重啟時全部清空。
 - **為什麼機器人驗證交給 Cloudflare（Turnstile 預先通關）。** 瀏覽器通過 Turnstile 後會拿到 Cloudflare 的通關 cookie。防火牆規則只放行有 cookie 的送件，所以機器人在 Cloudflare 那一端就被擋下，碰不到 GPU。主機只開 127.0.0.1，外面只能經 Tunnel 進來，繞不過這條規則。主機上也不用放 Turnstile 的密鑰。
 - **為什麼試用頁只放在 openformosa.com 底下。** 通關 cookie 屬於 openformosa.com。Safari 等瀏覽器不會從別的網站送出這個 cookie，所以 Hugging Face Space 改成入口頁，連到 asr.openformosa.com；openformosa.com 的文章可以直接嵌入（同一個網站）。
 
@@ -67,6 +68,13 @@
 
 5. 檢查：`curl localhost:8000/api/status`、`journalctl -u blackbear-demo -f`，再用手機打開 https://asr.openformosa.com/ 。
 
+6. 確認錄音不落盤（需要 `strace`）。它會盯著服務的每個行程，跑完整上傳、排隊中取消、上傳到一半中斷三種情況，只要有任何行程打開檔案來寫，就會列出來並回報失敗：
+
+   ```bash
+   sudo apt-get install -y strace
+   sudo python3 /opt/blackbear-demo/src/deploy/demo/tests/no_disk_writes.py --pid "$(systemctl show -p MainPID --value blackbear-demo)"
+   ```
+
 ## Cloudflare 設定（只要做一次）
 
 | 項目 | 位置 | 設定 |
@@ -92,7 +100,7 @@
 `BB_FAKE=1` 會用假模型取代真模型，排隊、限流與網頁都能測：
 
 ```bash
-pip install fastapi "uvicorn[standard]" httpx python-multipart websockets pytest numpy
+pip install fastapi "uvicorn[standard]" httpx websockets pytest numpy
 BB_FAKE=1 BB_WORKERS=2 python -m uvicorn server:app --app-dir deploy/demo --port 8765 &
 BB_DEMO_URL=http://127.0.0.1:8765 pytest deploy/demo/tests
 ```
