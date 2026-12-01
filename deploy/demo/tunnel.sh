@@ -65,13 +65,19 @@ say "DNS: $HOST -> tunnel"
 cloudflared tunnel route dns --overwrite-dns "$ID" "$HOST"
 
 say "service"
-if ! systemctl cat cloudflared.service >/dev/null 2>&1; then
-  cloudflared service install          # no token: it finds $DIR/config.yml and the credentials it names
+if [ -d /run/systemd/system ]; then
+  if ! systemctl cat cloudflared.service >/dev/null 2>&1; then
+    cloudflared service install          # no token: it finds $DIR/config.yml and the credentials it names
+  fi
+  systemctl enable -q cloudflared.service
+  systemctl restart cloudflared.service
+else
+  # No systemd (for example a container): keep it running with keep.sh, like the demo.
+  bash /opt/blackbear-demo/src/deploy/demo/start.sh tunnel
 fi
-systemctl enable -q cloudflared.service
-systemctl restart cloudflared.service
 
 rm -f "$CERT"
 echo "removed the account certificate; the host keeps only the tunnel credentials"
 sleep 5
-systemctl --no-pager --lines=5 status cloudflared.service || true
+if [ -d /run/systemd/system ]; then systemctl --no-pager --lines=5 status cloudflared.service || true
+else tail -n 5 /opt/blackbear-demo/run/tunnel.log; fi

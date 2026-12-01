@@ -65,8 +65,21 @@ MODES = {'transcribe', 'ask'}
 
 
 # ---------------------------------------------------------------------------------------------- model processes
+def _die_with_parent() -> None:
+    """Linux: end this model process when the server process dies, so a restart never leaves GPU memory held."""
+    try:
+        import ctypes
+        import signal
+        ctypes.CDLL(None, use_errno=True).prctl(1, int(signal.SIGKILL))       # PR_SET_PDEATHSIG
+        if os.getppid() == 1:                                                  # the parent was already gone
+            os._exit(0)
+    except Exception:
+        pass
+
+
 def worker_main(idx: int, tasks, results, model: str, fake: bool) -> None:
     """One model copy. Reads (job_id, mode, pcm_bytes, params) and answers ('done' | 'error', idx, job_id, text, seconds)."""
+    _die_with_parent()
     if fake:
         asr = None
     else:

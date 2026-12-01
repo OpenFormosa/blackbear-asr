@@ -45,6 +45,8 @@
 
    它會安裝 Python 3.12、PyTorch（CUDA 13），建立 `blackbear-demo` 服務，開機會自動啟動。最後會列出還缺什麼。
 
+   **主機是容器、沒有 systemd 時**（例如 PID 1 不是 init），腳本會自動改用 `start.sh`：用 `keep.sh` 在背景執行服務和 tunnel，程式結束 5 秒後自動重開，記錄在 `/opt/blackbear-demo/run/`。容器重新啟動後沒有東西會自動把它們叫起來，要再執行一次 `sudo bash /opt/blackbear-demo/src/deploy/demo/start.sh`。
+
 3. 放模型權重，二選一：
 
    - 在設定檔填 `HF_TOKEN`，重跑步驟 2。
@@ -73,7 +75,11 @@
    ```bash
    sudo apt-get install -y strace
    sudo python3 /opt/blackbear-demo/src/deploy/demo/tests/no_disk_writes.py --pid "$(systemctl show -p MainPID --value blackbear-demo)"
+   # 沒有 systemd 的主機：
+   sudo python3 /opt/blackbear-demo/src/deploy/demo/tests/no_disk_writes.py --pid auto
    ```
+
+   它也會確認 strace 真的有盯到伺服器（看得到連線進來），盯不到就直接判失敗，不會誤報通過。
 
 ## Cloudflare 設定（只要做一次）
 

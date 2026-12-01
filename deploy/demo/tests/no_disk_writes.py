@@ -8,6 +8,8 @@ listed and the script exits with 1.
 
     # on the GPU host (needs root for strace):
     sudo python3 deploy/demo/tests/no_disk_writes.py --pid "$(systemctl show -p MainPID --value blackbear-demo)"
+    # on a host without systemd (finds the uvicorn process of server:app itself):
+    sudo python3 deploy/demo/tests/no_disk_writes.py --pid auto
     # anywhere, against a stub model:
     python3 deploy/demo/tests/no_disk_writes.py --start
 
@@ -84,6 +86,14 @@ def descendants(pid: int) -> list[int]:
     return out
 
 
+def _is_server(pid: int) -> bool:
+    try:
+        cmd = open(f'/proc/{pid}/cmdline', 'rb').read().split(b'\0')
+    except OSError:
+        return False
+    return any(c.endswith(b'uvicorn') for c in cmd[:3]) and b'server:app' in cmd
+
+
 def scenarios(base: str, clip: bytes) -> None:
     lanes = request(base, 'GET', '/api/status')[1].get('workers', 1)
     run = int(time.time()) % 200
@@ -135,7 +145,7 @@ def scenarios(base: str, clip: bytes) -> None:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     g = ap.add_mutually_exclusive_group(required=True)
-    g.add_argument('--pid', type=int, help='main PID of a running demo server')
+    g.add_argument('--pid', help="main PID of a running demo server, or 'auto' to find the uvicorn process of server:app")
     g.add_argument('--start', action='store_true', help='start a stub server (BB_FAKE=1) for the check')
     ap.add_argument('--url', default='http://127.0.0.1:8000')
     ap.add_argument('--seconds', type=float, default=60.)
@@ -157,11 +167,23 @@ def main() -> int:
             time.sleep(0.5)
         a.pid = server.pid
 
-    pids = descendants(a.pid)
+    if a.pid == 'auto':
+        found = [int(d) for d in os.listdir('/proc') if d.isdigit() and _is_server(int(d))]
+        if len(found) != 1:
+            print(f'FAIL: expected one uvicorn server:app process, found {found}; pass --pid'); return 1
+        a.pid = found[0]
+    pids = descendants(int(a.pid))
     log = tempfile.NamedTemporaryFile(prefix='bb-strace-', suffix='.log', delete=False).name
-    tracer = subprocess.Popen(['strace', '-f', '-qq', '-e', 'trace=open,openat,openat2,creat', '-o', log]
-                              + [x for p in pids for x in ('-p', str(p))], stderr=subprocess.DEVNULL)
+    errf = tempfile.TemporaryFile()
+    # accept4 is traced only as a positive control: it proves strace really watched the server during the test.
+    tracer = subprocess.Popen(['strace', '-f', '-qq', '-e', 'trace=open,openat,openat2,creat,accept,accept4', '-o', log]
+                              + [x for p in pids for x in ('-p', str(p))], stderr=errf)
     time.sleep(2)
+    errf.seek(0); err = errf.read().decode(errors='replace').strip()
+    if tracer.poll() is not None or 'ptrace' in err or 'Operation not permitted' in err:
+        print(f'FAIL: strace could not attach to the server processes: {err or "strace exited"}')
+        if server is not None: server.terminate()
+        return 1
     print(f'watching {len(pids)} processes: {pids}')
     clip = pcm(a.seconds)
     print(f'test clip: {a.seconds:.0f} s, {len(clip) / 1e6:.2f} MB')
@@ -173,8 +195,10 @@ def main() -> int:
         if server is not None:
             server.terminate(); server.wait(timeout=10)
 
-    writes = []
+    writes, accepts = [], 0
     for line in open(log, errors='replace'):
+        if re.search(r'\baccept4?\(', line) and '= -1' not in line:
+            accepts += 1
         m = re.search(r'(?:open|openat|openat2|creat)\((?:[^,]*, )?"([^"]*)", ([^,)]*)', line)
         if not m or '= -1' in line:
             continue
@@ -182,6 +206,9 @@ def main() -> int:
         if (any(f in flags for f in WRITE_FLAGS) or line.split('(')[0].endswith('creat')) and not path.startswith(IGNORE):
             writes.append(line.strip())
     os.unlink(log)
+    if accepts == 0:
+        print('\nFAIL: strace saw no connections, so it was not watching the server; the result would mean nothing')
+        return 1
     if writes:
         print(f'\nFAIL: {len(writes)} file(s) opened for writing:'); print('\n'.join(writes[:20]))
         return 1

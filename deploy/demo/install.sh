@@ -69,9 +69,10 @@ fi
 [ -n "${BB_TURNSTILE_SITEKEY:-}" ] || MISSING+=("BB_TURNSTILE_SITEKEY (no bot check; see README for pre-clearance)")
 
 say "services"
-MPS_LINES=""
-if [ "${BB_MPS:-0}" = "1" ]; then
-  cat > /etc/systemd/system/blackbear-mps.service <<EOF
+if [ -d /run/systemd/system ]; then
+  MPS_LINES=""
+  if [ "${BB_MPS:-0}" = "1" ]; then
+    cat > /etc/systemd/system/blackbear-mps.service <<EOF
 [Unit]
 Description=NVIDIA MPS for the BlackBear-ASR demo
 After=multi-user.target
@@ -87,14 +88,14 @@ Restart=on-failure
 [Install]
 WantedBy=multi-user.target
 EOF
-  MPS_LINES="Requires=blackbear-mps.service
+    MPS_LINES="Requires=blackbear-mps.service
 After=blackbear-mps.service"
-  systemctl daemon-reload; systemctl enable -q --now blackbear-mps.service
-else
-  systemctl disable -q --now blackbear-mps.service 2>/dev/null || true
-fi
+    systemctl daemon-reload; systemctl enable -q --now blackbear-mps.service
+  else
+    systemctl disable -q --now blackbear-mps.service 2>/dev/null || true
+  fi
 
-cat > /etc/systemd/system/blackbear-demo.service <<EOF
+  cat > /etc/systemd/system/blackbear-demo.service <<EOF
 [Unit]
 Description=BlackBear-ASR public demo
 After=network-online.target
@@ -120,12 +121,25 @@ PrivateTmp=true
 [Install]
 WantedBy=multi-user.target
 EOF
-systemctl daemon-reload
-systemctl enable -q blackbear-demo.service
-if [ -f "$APP/model/config.json" ]; then systemctl restart blackbear-demo.service; else echo "not starting the demo: no weights yet"; fi
+  systemctl daemon-reload
+  systemctl enable -q blackbear-demo.service
+  if [ -f "$APP/model/config.json" ]; then systemctl restart blackbear-demo.service; else echo "not starting the demo: no weights yet"; fi
+
+else
+  # No systemd (for example a container): start.sh runs the demo under keep.sh, which restarts it if it exits.
+  echo "no systemd on this host: using $APP/src/deploy/demo/start.sh"
+  bash "$APP/src/deploy/demo/start.sh" demo
+fi
 
 say "Cloudflare Tunnel"
-if [ -f /etc/cloudflared/config.yml ] && systemctl cat cloudflared.service >/dev/null 2>&1; then
+if [ ! -d /run/systemd/system ]; then
+  if [ -f /etc/cloudflared/config.yml ] || [ -n "${CF_TUNNEL_TOKEN:-}" ]; then
+    command -v cloudflared >/dev/null || { curl -fsSL -o /tmp/cloudflared.deb https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb && dpkg -i /tmp/cloudflared.deb >/dev/null && rm -f /tmp/cloudflared.deb; }
+    bash "$APP/src/deploy/demo/start.sh" tunnel
+  else
+    MISSING+=("Cloudflare Tunnel: run 'sudo bash $APP/src/deploy/demo/tunnel.sh' (browser login, no token), or set CF_TUNNEL_TOKEN")
+  fi
+elif [ -f /etc/cloudflared/config.yml ] && systemctl cat cloudflared.service >/dev/null 2>&1; then
   systemctl restart cloudflared.service          # set up by tunnel.sh (browser login, no token)
   echo "tunnel from /etc/cloudflared/config.yml"
 elif [ -n "${CF_TUNNEL_TOKEN:-}" ]; then
@@ -153,4 +167,4 @@ for _ in $(seq 1 90); do
   sleep 5
 done
 curl -fsS http://127.0.0.1:8000/api/status && echo
-echo "logs: journalctl -u blackbear-demo -f"
+if [ -d /run/systemd/system ]; then echo "logs: journalctl -u blackbear-demo -f"; else echo "logs: $APP/run/demo.log (after a host restart: sudo bash $APP/src/deploy/demo/start.sh)"; fi
