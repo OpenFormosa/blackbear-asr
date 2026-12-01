@@ -189,7 +189,8 @@ If general data gets much worse: fewer epochs, lower learning rates, or mix some
 
 ## FAQ
 
-- **Out of memory**: lower `--max-batch-seconds` (e.g. 60), or go back to `--train-part acoustic`.
+- **Out of memory**: lower `--max-batch-seconds` (e.g. 60), or go back to `--train-part acoustic`. A batch that runs out of memory is first split in halves (the gradients are summed, so the step is the same); only a single clip that still does not fit is skipped. The log counts split and skipped batches, and `--max-skip-rate` stops a run that skips too many.
+- **Long runs**: `--check-pairs 20` (the default) transcribes 20 training clips with the starting model before training and stops if most do not match their transcript, the usual sign of rows shifted against the audio. `--workers 8 --wave-cache DIR` reads the audio in parallel and keeps it for the next run; `--save-every N` keeps the latest state in `OUT/last` and `--resume` continues from it.
 - **The error rate does not move**: check that transcripts match the audio and `language` is right; read the `evaluate.py --out` file clip by clip.
 - **The development score falls, then rises**: over-fitting. The best version is already kept; train fewer epochs next time.
 - **Several GPUs**: this script uses one. See `src/blackbear_ice/training/twtrain.py` for multi-GPU training.

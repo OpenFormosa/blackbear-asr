@@ -181,6 +181,11 @@ done: 158 steps in 392s; best dev error rate 4.03% (before fine-tuning 4.72%), m
 | `--eval-every` | 200 | 每幾步評一次開發集。資料少時調小，才不會錯過最好的那一版 |
 | `--max-dev` | 200 | 每次評幾段開發集。200 段約需 1 分鐘 |
 | `--max-steps` | 無 | 只跑幾步就停，用來先確認環境 |
+| `--check-pairs` | 20 | 訓練前用原模型轉寫幾段訓練資料；大部分對不上逐字稿就停下（常見原因是清單和音檔錯位）。原模型完全不會的語言用 `0` 關掉 |
+| `--workers` | 1 | 用幾個行程讀音檔、轉取樣率。資料有幾萬段時建議 8 以上 |
+| `--wave-cache` | 無 | 把讀好的音檔存在這個資料夾，下次直接讀（同一份清單才會用） |
+| `--save-every` | 0 | 每幾步把目前狀態存到 `輸出資料夾/last`；中斷後加 `--resume` 從那裡接續 |
+| `--max-skip-rate` | 0.05 | 最近 500 批裡被跳過的比例超過這個值就停下，不要白跑 |
 
 預設學習率就是原本最後幾輪訓練用的值，學習率會先暖身 3%，再逐步降到 10%。
 
@@ -224,7 +229,7 @@ python scripts/transcribe.py --model runs/my-blackbear-asr silence.wav
 
 ## 常見問題
 
-- **記憶體不足**：先調小 `--max-batch-seconds`（例如 60），或改回 `--train-part acoustic`。
+- **記憶體不足**：先調小 `--max-batch-seconds`（例如 60），或改回 `--train-part acoustic`。程式遇到記憶體不足會先把那一批切成兩半重試（梯度相加，結果等同原本那一步），切到單段還放不下才跳過；log 會顯示切了幾批、跳過幾批。
 - **錯誤率完全不降**：先確認逐字稿和錄音對得上，再確認 `language` 填對。也可以打開 `evaluate.py --out` 寫出的檔，逐句看錯在哪裡。
 - **開發集分數先降後升**：過度擬合。程式已經自動保留最好的那一版；下次可以少跑幾個 epoch。
 - **想用多張 GPU**：這支腳本只用一張 GPU。多張 GPU 訓練請參考原始訓練程式 `src/blackbear_ice/training/twtrain.py`。

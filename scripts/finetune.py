@@ -17,8 +17,16 @@ What is trained (--train-part):
 Prepare the manifests with scripts/prepare_manifest.py and compare before / after with scripts/evaluate.py (docs/tutorials/05-finetune.md).
 The development set is scored before training and every --eval-every steps; the output folder is written only when the score improves.
 The output folder has the release layout, so BlackBearASR.from_pretrained(out) loads it.
+
+For long runs (many hours of audio):
+    --check-pairs N   before training, transcribe N random training clips with the starting model and stop when most of them
+                      share almost nothing with their transcript (rows shifted against the audio, wrong files)
+    --workers N       read and resample the audio in N processes; --wave-cache DIR keeps the decoded audio for the next run
+    --save-every N    also keep the latest state in OUT/last (release layout + step.json); --resume continues from it
+    A batch that runs out of GPU memory is split in halves (gradients are summed, so the step is the same); a batch that still
+    fails is skipped, and training stops when more than --max-skip-rate of the last 500 batches were skipped.
 """
-import argparse, json, math, random, shutil, sys, time
+import argparse, collections, gc, json, math, random, shutil, sys, time
 from pathlib import Path
 
 import torch
@@ -36,6 +44,23 @@ def read_manifest(path):
         p = Path(r['audio']); p = p if p.is_absolute() else base / p
         rows.append(dict(audio=str(p), text=r['text'], task=LANGUAGE_TASK[lang], instruction=r.get('instruction') or TRANSCRIBE[LANGUAGE_TASK[lang]]))
     return rows
+
+
+def read_waves(paths, workers=1, cache=None):
+    """16 kHz int16 audio for every path, decoded in `workers` processes; `cache` keeps them in one .npy for the next run"""
+    import numpy as np
+    cache = Path(cache) if cache else None
+    if cache and (cache / 'index.json').exists() and json.loads((cache / 'index.json').read_text(encoding='utf-8')) == paths:
+        flat = np.load(cache / 'waves.npy', mmap_mode='r'); off = np.load(cache / 'offsets.npy')
+        print(f'audio read from {cache}', flush=True); return [np.array(flat[off[i]:off[i + 1]]) for i in range(len(paths))]
+    if workers > 1:
+        from concurrent.futures import ProcessPoolExecutor
+        with ProcessPoolExecutor(workers) as ex: waves = list(ex.map(load_audio, paths, chunksize=64))
+    else: waves = [load_audio(p) for p in paths]
+    if cache:
+        cache.mkdir(parents=True, exist_ok=True); np.save(cache / 'waves.npy', np.concatenate(waves) if waves else np.zeros(0, np.int16))
+        np.save(cache / 'offsets.npy', np.cumsum([0] + [len(w) for w in waves])); (cache / 'index.json').write_text(json.dumps(paths), encoding='utf-8')
+    return waves
 
 
 def batches(rows, waves, max_seconds, rng):
@@ -57,6 +82,49 @@ def collate(idx, rows, waves, ids):
                 tasks=[rows[i]['task'] for i in idx], instructions=[rows[i]['instruction'] for i in idx])
 
 
+def is_oom(e):
+    return isinstance(e, torch.cuda.OutOfMemoryError) or 'out of memory' in str(e)
+
+
+def backward(core, b, rows, waves, ids):
+    """loss.backward() for batch b.  On out-of-memory the batch is split in halves and the gradients are summed, each half
+    weighted by its share of the clips.  Returns (stats, number of splits, reason); stats is None when the batch was skipped."""
+    pending = [b]; stats = None; splits = 0
+    while pending:
+        sub = pending.pop(0); oom = False
+        try:
+            x = collate(sub, rows, waves, ids)
+            loss, stats = core(x['wave'], x['n_src'], x['tokens'], x['token_len'], 16000, x['texts'], x['tasks'], x['instructions'])
+            (loss * (len(sub) / len(b))).backward(); del loss, x
+        except (RuntimeError, ValueError) as e:
+            if not is_oom(e): return None, splits, f'{type(e).__name__}: {str(e)[:120]}'
+            oom = True
+        if oom:            # freed outside the except block, whose traceback still holds the activations
+            loss = x = stats = None; gc.collect(); torch.cuda.empty_cache()
+            if len(sub) == 1: return None, splits, f'out of memory on one {len(waves[sub[0]]) / 16000:.1f} s clip'
+            pending = [sub[:len(sub) // 2], sub[len(sub) // 2:]] + pending; splits += 1
+    return stats, splits, ''
+
+
+def check_pairs(asr, rows, waves, n, seed):
+    """transcribe n random training clips with the starting model and stop when most of them share almost nothing with their
+    transcript.  That is what rows shifted against the audio look like, and a run on such data learns to ignore the audio."""
+    from blackbear_ice.evaluation.scoring import edit_distance
+    from blackbear_ice.training.text import ctc_text
+    inv = {v: k for k, v in LANGUAGE_TASK.items()}; bad = []
+    pick = random.Random(seed).sample(range(len(rows)), min(n, len(rows)))
+    asr.core.eval(); asr.core.ice.barbet.eval()
+    for i in pick:
+        r = rows[i]; hyp = asr.transcribe(waves[i], sample_rate=16000, language=inv[r['task']], instruction=r['instruction'])
+        ref, h = ctc_text(r['text']).replace(' ', ''), ctc_text(hyp).replace(' ', '')
+        if ref and edit_distance(ref, h) / len(ref) >= 0.8: bad.append((r['audio'], r['text'], hyp))
+    print(f'check: {len(pick) - len(bad)} of {len(pick)} random training clips match their transcript', flush=True)
+    if len(bad) * 2 > len(pick):
+        for path, text, hyp in bad[:5]: print(f'  {path}\n    transcript:  {text}\n    model heard: {hyp}')
+        raise SystemExit('stopped: most transcripts do not match their audio (rows shifted, wrong files?). Fix the manifest, '
+                         'or pass --check-pairs 0 when the starting model cannot transcribe this language at all.')
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--model', required=True, help='release folder or Hugging Face repo id'); ap.add_argument('--train', required=True); ap.add_argument('--dev')
@@ -66,23 +134,34 @@ def main():
     ap.add_argument('--seed', type=int, default=0); ap.add_argument('--eval-every', type=int, default=200)
     ap.add_argument('--max-steps', type=int, help='stop after this many steps (a quick check that everything runs)')
     ap.add_argument('--max-dev', type=int, default=200, help='development clips scored at each evaluation')
+    ap.add_argument('--check-pairs', type=int, default=20, help='training clips transcribed before training to catch misaligned transcripts (0: off)')
+    ap.add_argument('--workers', type=int, default=1, help='processes that read and resample the training audio')
+    ap.add_argument('--wave-cache', help='folder for the decoded training audio (written on the first run, read afterwards)')
+    ap.add_argument('--save-every', type=int, default=0, help='keep the latest state in OUT/last every N steps (0: off)')
+    ap.add_argument('--resume', action='store_true', help='continue from OUT/last (written by --save-every)')
+    ap.add_argument('--max-skip-rate', type=float, default=0.05, help='stop when a larger share of the last 500 batches was skipped')
     a = ap.parse_args()
     from blackbear_ice.data.tokenizer import AcousticTokenizer
     from blackbear_ice.training.text import ctc_text
     from blackbear_ice.training.twtrain import lr_at
 
-    torch.manual_seed(a.seed); rng = random.Random(a.seed)
-    asr = BlackBearASR.from_pretrained(a.model); core = asr.core; lm = core.ice.barbet; dev = asr.device
+    out = Path(a.out); last = out / 'last'; state = {}
+    if a.resume:
+        if not (last / 'step.json').exists(): raise SystemExit(f'--resume: {last / "step.json"} not found (written by --save-every)')
+        state = json.loads((last / 'step.json').read_text()); print(f'resume from {last} at step {state["step"]}', flush=True)
+    torch.manual_seed(a.seed); rng = random.Random(a.seed + state.get('step', 0))
+    asr = BlackBearASR.from_pretrained(str(last) if state else a.model); core = asr.core; lm = core.ice.barbet; dev = asr.device
     src = Path(a.model) if Path(a.model).exists() else None
     if src is None:
         from huggingface_hub import snapshot_download
         src = Path(snapshot_download(a.model, allow_patterns=['*.json', '*.yaml', '*.py', '*.txt', '*.model', 'LICENSE*', 'NOTICE*', 'README.md']))
     actok = AcousticTokenizer.load(src / 'acoustic_tokenizer.json')
 
-    rows = read_manifest(a.train); waves = [load_audio(r['audio']) for r in rows]; ids = [actok.encode(ctc_text(r['text'])) for r in rows]
+    rows = read_manifest(a.train); waves = read_waves([r['audio'] for r in rows], a.workers, a.wave_cache); ids = [actok.encode(ctc_text(r['text'])) for r in rows]
     keep = [i for i in range(len(rows)) if ids[i] and 16000 <= len(waves[i]) <= 30 * 16000]
     print(f'{len(keep)} of {len(rows)} training clips kept (1-30 s, non-empty text)'); rows = [rows[i] for i in keep]; waves = [waves[i] for i in keep]; ids = [ids[i] for i in keep]
     dev_rows = read_manifest(a.dev)[:a.max_dev] if a.dev else []
+    if a.check_pairs and not state: check_pairs(asr, rows, waves, a.check_pairs, a.seed)
 
     # parameter groups as in training: acoustic encoder, new modules (bridge / heads / aux), Barbet
     core.requires_grad_(True); lm.requires_grad_(a.train_part == 'all')
@@ -98,28 +177,41 @@ def main():
 
     steps_per_epoch = len(batches(rows, waves, a.max_batch_seconds, random.Random(0))); total = max(1, math.ceil(a.epochs * steps_per_epoch))
     if a.max_steps: total = min(total, a.max_steps)
-    out = Path(a.out); best = before = math.inf; step = 0; t0 = time.time()
+    step = state.get('step', 0); best = state.get('best', math.inf); before = state.get('before', math.inf); t0 = time.time()
+    if state and (out / 'dev.json').exists(): best = min(best, json.loads((out / 'dev.json').read_text())['error_rate'])   # saved after the last state
     print(f'{len(rows)} clips, {sum(map(len, waves)) / 16000 / 3600:.2f} h; {steps_per_epoch} steps per epoch, {total} steps', flush=True)
-    if dev_rows:
+    if dev_rows and not state:
         best = before = dev_error(asr, dev_rows); print(f'step 0: dev error rate {100 * before:.2f}% ({len(dev_rows)} clips, before fine-tuning)', flush=True)
+    n_skip = n_split = 0; recent = collections.deque(maxlen=500)
     core.train(); lm.train()
     while step < total:
         for b in batches(rows, waves, a.max_batch_seconds, rng):
             if step >= total: break
             f = lr_at(step, total, 0.03, 0.1)
             for g in opt.param_groups: g['lr'] = lrs[g['name']] * f
-            x = collate(b, rows, waves, ids)
-            loss, stats = core(x['wave'], x['n_src'], x['tokens'], x['token_len'], 16000, x['texts'], x['tasks'], x['instructions'])
-            opt.zero_grad(set_to_none=True); loss.backward()
+            opt.zero_grad(set_to_none=True)
+            stats, splits, why = backward(core, b, rows, waves, ids)
+            n_split += splits > 0; recent.append(stats is None)
+            if stats is None:
+                opt.zero_grad(set_to_none=True); step += 1; n_skip += 1; print(f'step {step}: skip batch ({why})', flush=True)
+                if len(recent) >= 100 and sum(recent) / len(recent) > a.max_skip_rate:
+                    raise SystemExit(f'stopped: {sum(recent)} of the last {len(recent)} batches were skipped (try a smaller --max-batch-seconds)')
+                continue
             torch.nn.utils.clip_grad_norm_([p for g in opt.param_groups for p in g['params']], 1.0); opt.step(); step += 1
-            if step % 20 == 0: print(f'step {step}/{total} loss {float(stats[0]):.4f} ctc {float(stats[1]):.4f} ar {float(stats[5]):.4f} {time.time() - t0:.0f}s', flush=True)
+            if step % 20 == 0: print(f'step {step}/{total} loss {float(stats[0]):.4f} ctc {float(stats[1]):.4f} ar {float(stats[5]):.4f} {time.time() - t0:.0f}s'
+                                    + (f' (skipped {n_skip}, split {n_split})' if n_skip or n_split else ''), flush=True)
             if dev_rows and (step % a.eval_every == 0 or step == total):
                 score = dev_error(asr, dev_rows); print(f'step {step}: dev error rate {100 * score:.2f}% ({len(dev_rows)} clips)', flush=True)
                 if score < best:
                     best = score; save(core, lm, src, out, a.train_part); print(f'  best so far, saved to {out}', flush=True)
+                    (out / 'dev.json').write_text(json.dumps(dict(step=step, error_rate=score, before=before)))
                 core.train(); lm.train()
+            if a.save_every and step % a.save_every == 0 and step < total:
+                save(core, lm, src, last, a.train_part); (last / 'step.json').write_text(json.dumps(dict(step=step, best=best, before=before)))
+                print(f'  latest state saved to {last}', flush=True)
 
     if not dev_rows: save(core, lm, src, out, a.train_part)
+    if n_skip or n_split: print(f'skipped {n_skip} batches; split {n_split} batches to fit in memory')
     if torch.cuda.is_available(): print(f'peak GPU memory {torch.cuda.max_memory_allocated() / 2**30:.1f} GB')
     print(f'done: {step} steps in {time.time() - t0:.0f}s' + (f'; best dev error rate {100 * best:.2f}% (before fine-tuning {100 * before:.2f}%), model in {out}' if dev_rows else f'; model in {out}'))
 
