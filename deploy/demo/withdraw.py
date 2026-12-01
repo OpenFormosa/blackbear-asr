@@ -19,8 +19,8 @@ Hub's garbage collection runs; the script deletes it anyway and reports FAIL.
 
 The Hub's download servers can keep a copy of a file that was downloaded recently for a while after the stored
 object is gone. So the script never downloads anything before it deletes, and it waits --settle seconds after
-deleting before its first download: the deletion takes a moment to reach the storage, and a download in that moment
-puts a fresh copy in the cache (seen on 12/1). When the only thing left is the old revision still handing out
+deleting before its first download: the deletion can take more than a minute to reach the storage, and a download
+in that time puts a fresh copy in the cache (seen on 12/1: once at once, once after 60 s still not). When the only thing left is the old revision still handing out
 content, it reports WAIT (exit 3) and prints the --recheck command to run later.
 Exit codes: 0 PASS, 1 FAIL, 2 bad input, 3 WAIT. Reply to the visitor only after PASS.
 """
@@ -73,8 +73,8 @@ def main() -> int:
     ap.add_argument('code', help='the code the visitor sent, like 5842-C55B')
     ap.add_argument('--repo', default=REPO)
     ap.add_argument('--yes', action='store_true', help='really delete (default: only list)')
-    ap.add_argument('--settle', type=int, default=60, metavar='SECONDS',
-                    help='wait this long after deleting before the first download check (default 60)')
+    ap.add_argument('--settle', type=int, default=300, metavar='SECONDS',
+                    help='wait this long after deleting before the first download check (default 300)')
     ap.add_argument('--recheck', metavar='REVISION', help='only check that the old revision a withdrawal printed no '
                                                           'longer hands out the files')
     a = ap.parse_args()
