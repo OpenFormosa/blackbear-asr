@@ -13,6 +13,8 @@ mkdir -p "$RUN"
 ours() {
   local pidf="$RUN/$1.pid" p
   [ -s "$pidf" ] || return 1
+  # The loop itself has the pid file in its command line (also true for copies started by older versions).
+  tr '\0' '\n' 2>/dev/null <"/proc/$(cat "$pidf")/cmdline" | grep -qxF "$pidf" && return 0
   for p in $(pgrep -g "$(cat "$pidf")" 2>/dev/null); do
     tr '\0' '\n' 2>/dev/null <"/proc/$p/environ" | grep -qx "BB_KEEP=$1" && return 0
   done
