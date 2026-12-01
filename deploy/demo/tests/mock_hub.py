@@ -5,12 +5,19 @@
     HF_ENDPOINT=http://127.0.0.1:8790 BB_FEEDBACK=1 BB_FEEDBACK_REPO=OpenFormosa/test BB_FEEDBACK_TOKEN=x BB_FAKE=1 uvicorn ...
 
 It answers the four requests huggingface_hub makes for a commit (pre-upload, LFS batch, LFS upload, commit) and keeps
-every committed file in memory. GET /_mock/files lists them as {path: base64 content}; POST /_mock/fail makes the
-next commit fail once. Only the standard library is used.
+every committed file in memory. Like the real Hub, the pre-upload answer follows the repo's .gitattributes: a path that
+matches a filter=lfs rule is an LFS file, anything else a regular git file. The rules start as the real dataset's.
+
+    GET  /_mock/files           {commits, files: {path: base64 content}, lfs: [paths stored as LFS], lfs_objects: n}
+    POST /_mock/fail            the next commit fails once
+    POST /_mock/gitattributes   replaces the .gitattributes rules with the request body
+
+Only the standard library is used.
 """
 from __future__ import annotations
 
 import base64
+import fnmatch
 import hashlib
 import json
 import re
@@ -18,8 +25,18 @@ import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 FILES: dict[str, bytes] = {}
-LFS: dict[str, bytes] = {}
-STATE = {'commits': 0, 'fail_next': False}
+LFS: dict[str, bytes] = {}              # uploaded LFS objects by sha256, committed or not
+LFS_PATHS: set[str] = set()             # committed paths that point to an LFS object
+DATASET_ATTRS = '*.wav filter=lfs diff=lfs merge=lfs -text\ndata/** filter=lfs diff=lfs merge=lfs -text\n'
+STATE = {'commits': 0, 'fail_next': False, 'gitattributes': DATASET_ATTRS}
+
+
+def is_lfs(path: str) -> bool:
+    for line in STATE['gitattributes'].splitlines():
+        parts = line.split()
+        if len(parts) > 1 and 'filter=lfs' in parts[1:] and fnmatch.fnmatch(path, parts[0]):
+            return True
+    return False
 
 
 class Hub(BaseHTTPRequestHandler):
@@ -37,7 +54,8 @@ class Hub(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == '/_mock/files':
             return self._json({'commits': STATE['commits'],
-                               'files': {p: base64.b64encode(d).decode() for p, d in FILES.items()}})
+                               'files': {p: base64.b64encode(d).decode() for p, d in FILES.items()},
+                               'lfs': sorted(LFS_PATHS), 'lfs_objects': len(LFS)})
         self._json({'error': 'not found'}, 404)
 
     def do_PUT(self):
@@ -54,9 +72,11 @@ class Hub(BaseHTTPRequestHandler):
         p = self.path.split('?')[0]
         if p == '/_mock/fail':
             STATE['fail_next'] = True; self._body(); return self._json({'ok': True})
+        if p == '/_mock/gitattributes':
+            STATE['gitattributes'] = self._body().decode(); return self._json({'ok': True})
         if re.fullmatch(r'/api/datasets/[^/]+/[^/]+/preupload/[^/]+', p):
             files = json.loads(self._body()).get('files', [])
-            return self._json({'files': [{'path': f['path'], 'uploadMode': 'lfs' if f['path'].endswith('.wav') else 'regular',
+            return self._json({'files': [{'path': f['path'], 'uploadMode': 'lfs' if is_lfs(f['path']) else 'regular',
                                           'shouldIgnore': False, 'oid': None} for f in files]})
         if re.fullmatch(r'/datasets/[^/]+/[^/]+\.git/info/lfs/objects/batch', p):
             objs = json.loads(self._body()).get('objects', [])
@@ -72,9 +92,9 @@ class Hub(BaseHTTPRequestHandler):
             for ln in lines:
                 v = ln.get('value', {})
                 if ln.get('key') == 'file':
-                    FILES[v['path']] = base64.b64decode(v['content'])
+                    FILES[v['path']] = base64.b64decode(v['content']); LFS_PATHS.discard(v['path'])
                 elif ln.get('key') == 'lfsFile':
-                    FILES[v['path']] = LFS[v['oid']]
+                    FILES[v['path']] = LFS[v['oid']]; LFS_PATHS.add(v['path'])
             STATE['commits'] += 1
             oid = f'{STATE["commits"]:040x}'
             repo = p.split('/api/datasets/')[1].split('/commit/')[0]
