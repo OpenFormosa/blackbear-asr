@@ -18,7 +18,7 @@ say() { printf '\n== %s\n' "$*"; }
 [ -f "$ENV_FILE" ] || { echo "missing $ENV_FILE (copy demo.env.example and fill it in)"; exit 1; }
 chmod 600 "$ENV_FILE"
 set -a; . "$ENV_FILE"; set +a
-: "${HF_TOKEN:?HF_TOKEN is empty in $ENV_FILE}"
+MISSING=()
 
 say "system packages"
 export DEBIAN_FRONTEND=noninteractive
@@ -53,12 +53,19 @@ as_app uv pip install -q --python "$APP/venv/bin/python" -e "$APP/src" fastapi "
 as_app "$APP/venv/bin/python" -c "import torch; assert torch.cuda.is_available(), 'CUDA not visible to torch'; print('torch', torch.__version__, torch.cuda.get_device_name(0))"
 
 say "model weights"
-as_app env HF_TOKEN="$HF_TOKEN" "$APP/venv/bin/python" - <<'PY'
+if [ -n "${HF_TOKEN:-}" ]; then
+  as_app env HF_TOKEN="$HF_TOKEN" "$APP/venv/bin/python" - <<'PY'
 import os
 from huggingface_hub import snapshot_download
 p = snapshot_download('OpenFormosa/blackbear-asr', local_dir='/opt/blackbear-demo/model', token=os.environ['HF_TOKEN'])
 print('weights in', p)
 PY
+elif [ -f "$APP/model/config.json" ]; then
+  echo "HF_TOKEN is empty; keeping the weights already in $APP/model"
+else
+  MISSING+=("HF_TOKEN (weights not downloaded yet)")
+fi
+[ -n "${BB_TURNSTILE_SECRET:-}" ] || MISSING+=("BB_TURNSTILE_SITEKEY / BB_TURNSTILE_SECRET (no bot check)")
 
 say "services"
 MPS_LINES=""
@@ -114,7 +121,7 @@ WantedBy=multi-user.target
 EOF
 systemctl daemon-reload
 systemctl enable -q blackbear-demo.service
-systemctl restart blackbear-demo.service
+if [ -f "$APP/model/config.json" ]; then systemctl restart blackbear-demo.service; else echo "not starting the demo: no weights yet"; fi
 
 say "Cloudflare Tunnel"
 if [ -n "${CF_TUNNEL_TOKEN:-}" ]; then
@@ -127,8 +134,14 @@ if [ -n "${CF_TUNNEL_TOKEN:-}" ]; then
   fi
   systemctl restart cloudflared.service
 else
-  echo "CF_TUNNEL_TOKEN is empty: the demo runs on 127.0.0.1:8000 only"
+  MISSING+=("CF_TUNNEL_TOKEN (the demo runs on 127.0.0.1:8000 only)")
 fi
+
+if [ ${#MISSING[@]} -gt 0 ]; then
+  say "still missing in $ENV_FILE"; printf ' - %s\n' "${MISSING[@]}"
+  echo "fill them in, then run this script again"
+fi
+[ -f "$APP/model/config.json" ] || exit 0
 
 say "waiting for the model copies"
 for _ in $(seq 1 90); do
