@@ -159,9 +159,9 @@ footer a{color:var(--prose)}
     <form class="fix" id="fix" hidden>
       <label class="label" for="fixtext">正確的文字是</label>
       <textarea id="fixtext" rows="3" maxlength="1000"></textarea>
-      <p class="hint">會送出：原本的辨識結果、你改好的文字、語言和專有名詞設定。不記錄 IP。請先刪掉電話、地址這類個資。</p>
+      <p class="hint">只保存你改好的這段文字和語言設定，不保存原本的辨識結果和專有名詞，也不記錄 IP。送出前請刪掉電話、地址這類個資。</p>
       <label class="check"><input type="checkbox" id="fixaudio"><span>也附上這段錄音，讓模型學得更快</span></label>
-      <p class="hint">勾選代表這是你的聲音，或錄音裡說話的人都同意提供。錄音只用來訓練和評估 BlackBear-ASR，不會公開原始音檔。不勾選就只送文字。</p>
+      <p class="hint">勾選代表這是你的聲音，或錄音裡說話的人都同意提供。錄音會原樣保存，裡面說到的內容（包括個資）也在內。錄音只用來訓練和評估 BlackBear-ASR，不會公開原始音檔。不勾選就只送文字。</p>
       <div class="actions" style="margin-top:12px"><button type="submit" id="fixsend">送出修正</button><button type="button" id="fixcancel">取消</button></div>
       <p class="err" id="fixerr" role="alert"></p>
     </form>
@@ -169,7 +169,7 @@ footer a{color:var(--prose)}
   </section>
 
   <footer>
-    錄音只放在伺服器記憶體裡辨識，不會存成檔案，交給模型後就丟掉。辨識結果會在記憶體多留 10 分鐘，讓你切到別的 App 回來還看得到，之後自動刪除。<span id="fixnote" hidden>只有你送出修正時，修正的文字才會保存；勾選附上錄音，那段錄音才會一起保存，用來改進模型。想撤回，把回報代碼寄到 hello@openformosa.com。</span>請不要上傳別人的私人對話。<br>
+    錄音只放在伺服器記憶體裡辨識，不會存成檔案，交給模型後就丟掉。辨識結果會在記憶體多留 10 分鐘，讓你切到別的 App 回來還看得到，之後自動刪除。<span id="fixnote" hidden>只有你送出修正時，你改好的文字才會保存；勾選附上錄音，那段錄音才會一起保存，用來改進模型。想撤回，把回報代碼寄到 hello@openformosa.com。</span>請不要上傳別人的私人對話。<br>
     BlackBear-ASR 由 <a href="https://openformosa.com/" target="_blank" rel="noopener">OpenFormosa</a> 社群開發，模型與程式碼採 Apache 2.0：
     <a href="https://github.com/OpenFormosa/blackbear-asr" target="_blank" rel="noopener">GitHub</a> ·
     <a href="https://huggingface.co/OpenFormosa/blackbear-asr" target="_blank" rel="noopener">Hugging Face</a> ·

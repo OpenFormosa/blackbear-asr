@@ -96,35 +96,36 @@
 
 ## 使用者修正（選用）
 
-辨識結果下方有「結果不對？幫忙修正」。使用者改好文字送出；也可以自己勾選附上這段錄音（預設不勾）。沒有設定時，這個按鈕不出現，網頁只連到 GitHub issue。
+辨識結果下方有「結果不對？幫忙修正」。使用者改好文字送出；也可以自己勾選附上這段錄音（預設不勾）。要同時設定 `BB_FEEDBACK=1`、`BB_FEEDBACK_REPO`、`BB_FEEDBACK_TOKEN` 才會開啟，只貼 token 不會打開。沒開啟時，這個按鈕不出現，網頁只連到 GitHub issue。
 
 為什麼這樣設計：
 
 - **錄音照樣用完即丟。** 伺服器辨識完就不留錄音。使用者勾選附上錄音時，由瀏覽器把同一段錄音再送一次。伺服器在收件時記下錄音的指紋（SHA-256，只放記憶體），比對相同才收，所以不能拿別段錄音配這筆結果。
 - **防濫用。** 只收「轉成文字」的結果，10 分鐘內、每筆結果一次，同一 IP 每小時 20 次（`BB_FEEDBACK_PER_HOUR`）。要知道工作編號才能送，而編號只有送件的瀏覽器知道。
 - **主機上不落地。** 修正先放記憶體，每 30 秒（`BB_FEEDBACK_FLUSH`）合成一個 commit，傳到私有的 Hugging Face 資料集。檔案都在記憶體裡組好，以 `BytesIO` 交給 `huggingface_hub`，它就走一般 HTTP 上傳；如果給 bytes 或路徑，它會改走 Xet，而 Xet 會在本機留快取。上傳失敗就留在記憶體下次再試（最多 64 MB）。`tests/no_disk_writes.py --with-correction` 會驗證這一段也不寫檔。
-- **紀錄裡沒有 IP。** 每筆修正存成 `data/年-月/代碼.json`，附錄音時多一個同名 `.wav`（16 kHz 單聲道）。
+- **只存使用者確認過的文字。** 不存模型原本的辨識結果，也不存專有名詞。原因：使用者在修正欄刪掉的電話號碼，仍然會留在原本的辨識結果裡；專有名詞也常是人名。紀錄裡也沒有 IP。每筆修正存成 `data/年-月/代碼.json`，附錄音時多一個同名 `.wav`（16 kHz 單聲道）。錄音會原樣保存，裡面說到的內容也在內，勾選處有寫明。
 
 | 欄位 | 內容 |
 | --- | --- |
 | `id` | 回報代碼，例如 `5842-C55B`，使用者撤回時用 |
 | `time` | 送出時間（UTC，只到分鐘） |
 | `model` | 模型（Hub 上的名稱） |
-| `language`、`hotwords` | 使用者選的語言與專有名詞 |
-| `model_text`、`corrected_text` | 模型的結果、使用者改好的文字 |
+| `language` | 使用者選的語言 |
+| `corrected_text` | 使用者改好、確認送出的文字 |
 | `audio`、`audio_seconds`、`consent` | 錄音檔名、長度、同意文字的版本；沒附錄音時都是 `null` |
 
-**撤回**：使用者把代碼寄到 hello@openformosa.com。刪掉資料集裡那兩個檔案，再用 `HfApi().super_squash_history(repo_id, repo_type="dataset")` 清掉 git 歷史，才算真的刪除。
+**撤回**：使用者把代碼寄到 hello@openformosa.com。在有資料集寫入權限的電腦上執行 `python deploy/demo/withdraw.py 代碼 --yes`。只刪檔案不夠：舊的 commit 還留著文字，錄音的儲存物件也還能用舊版本下載。所以腳本會刪檔、永久刪除錄音的儲存物件、清掉 git 歷史，最後檢查現在的檔案、每個 commit、儲存物件和撤回前的版本都拿不到這兩個檔案，有一項沒過就回報 FAIL。
 
 **設定**（一次）：
 
 1. 在 Hugging Face 建立**私有**資料集 `OpenFormosa/blackbear-asr-feedback`，把 `feedback-dataset-card.md` 放成它的 README。
 2. 建立 fine-grained token，只給這個資料集寫入權限，其他全部不勾。
-3. 主機上：在 `/etc/blackbear-demo.env` 加 `BB_FEEDBACK_REPO=OpenFormosa/blackbear-asr-feedback`，再用下面的指令貼上 token（畫面不顯示、不進 shell 歷史），它會自動重啟 demo：
+3. 用測試資料驗證撤回：上傳一筆假的修正（含錄音），用 `withdraw.py` 撤回，要看到 PASS。
+4. 主機上：在 `/etc/blackbear-demo.env` 加 `BB_FEEDBACK_REPO=OpenFormosa/blackbear-asr-feedback`，用下面的指令貼上 token（畫面不顯示、不進 shell 歷史）：
    ```bash
    ssh -t 使用者@主機 sudo bash /opt/blackbear-demo/src/deploy/demo/set-secret.sh BB_FEEDBACK_TOKEN
    ```
-4. `curl -s localhost:8000/api/config` 應該看到 `"feedback":true`；`/metrics` 的 `blackbear_demo_correction_upload_errors_total` 應該維持 0。
+5. 確定要開放時，才加 `BB_FEEDBACK=1` 並重啟 demo。`curl -s localhost:8000/api/config` 應該看到 `"feedback":true`；`/metrics` 的 `blackbear_demo_correction_upload_errors_total` 應該維持 0。網站的隱私權政策要同時更新。
 
 ## Cloudflare 設定（只要做一次）
 
@@ -162,7 +163,7 @@ BB_DEMO_URL=http://127.0.0.1:8765 pytest deploy/demo/tests
 
 ```bash
 python3 deploy/demo/tests/mock_hub.py 8790 &
-HF_ENDPOINT=http://127.0.0.1:8790 BB_FEEDBACK_REPO=OpenFormosa/test BB_FEEDBACK_TOKEN=x BB_FEEDBACK_FLUSH=1 \
+HF_ENDPOINT=http://127.0.0.1:8790 BB_FEEDBACK=1 BB_FEEDBACK_REPO=OpenFormosa/test BB_FEEDBACK_TOKEN=x BB_FEEDBACK_FLUSH=1 \
   BB_FAKE=1 BB_WORKERS=2 python -m uvicorn server:app --app-dir deploy/demo --port 8765 &
 BB_DEMO_URL=http://127.0.0.1:8765 BB_MOCK_HUB_URL=http://127.0.0.1:8790 pytest deploy/demo/tests
 python3 deploy/demo/tests/no_disk_writes.py --start      # 也包含附錄音的修正，上傳到假的 Hub

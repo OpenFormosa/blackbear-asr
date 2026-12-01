@@ -64,7 +64,9 @@ class Settings:
         'BB_ALLOWED_ORIGINS', 'https://openformosa.com,https://voidful-blackbear-asr-demo.static.hf.space').split(',') if o])
     trust_cf: bool = _env('BB_TRUST_CF', '1') == '1'          # take the visitor IP from CF-Connecting-IP (only behind the tunnel)
     ga_id: str = _env('BB_GA_ID', '')
-    # Corrections from visitors go to this private Hugging Face dataset. Empty = the page only links to a GitHub issue.
+    # Corrections from visitors go to this private Hugging Face dataset. Off unless BB_FEEDBACK=1 AND repo AND token
+    # are set, so pasting a token alone never switches it on. Off = the page only links to a GitHub issue.
+    feedback_on: bool = _env('BB_FEEDBACK', '0') == '1'
     feedback_repo: str = _env('BB_FEEDBACK_REPO', '')
     feedback_token: str = _env('BB_FEEDBACK_TOKEN', '')        # fine-grained token: write access to that dataset only
     feedback_per_hour: int = int(_env('BB_FEEDBACK_PER_HOUR', '20'))
@@ -114,6 +116,8 @@ def worker_main(idx: int, tasks, results, model: str, fake: bool) -> None:
             if asr is None:
                 time.sleep(float(params.get('fake_delay', 0.4 + len(wav) / SAMPLE_RATE * 0.05)))
                 text = f'（測試模式）{mode}，{len(wav) / SAMPLE_RATE:.1f} 秒，語言 {params.get("language")}'
+                if params.get('hotwords'):          # echo them, so tests can check they never reach a stored record
+                    text += '，' + '、'.join(params['hotwords'])
             elif mode == 'ask':
                 text = asr.ask(wav, params['question'], sample_rate=SAMPLE_RATE)
             else:
@@ -316,7 +320,7 @@ class Engine:
 
 
 # ---------------------------------------------------------------------------------------------- corrections
-CONSENT_VERSION = '2026-12-01'      # date of the consent text next to the audio checkbox in web/index.html
+CONSENT_VERSION = '2026-12-01b'      # date of the consent text next to the audio checkbox in web/index.html
 MAX_FIX_CHARS = 1000
 
 
@@ -392,7 +396,8 @@ class FeedbackSink:
 
 # ---------------------------------------------------------------------------------------------- HTTP
 engine = Engine(S)
-feedback = FeedbackSink(S.feedback_repo, S.feedback_token, S.feedback_per_hour) if S.feedback_repo and S.feedback_token else None
+feedback = (FeedbackSink(S.feedback_repo, S.feedback_token, S.feedback_per_hour)
+            if S.feedback_on and S.feedback_repo and S.feedback_token else None)
 app = FastAPI(title='BlackBear-ASR demo', docs_url=None, redoc_url=None, openapi_url=None)
 app.add_middleware(CORSMiddleware, allow_origins=S.allowed_origins, allow_methods=['GET', 'POST'], allow_headers=['*'])
 
@@ -552,7 +557,12 @@ async def cancel_job(job_id: str):
 @app.post('/api/feedback')
 async def create_feedback(request: Request):
     """A visitor's correction of a transcript. Body: see split_body. JSON: job (id), text (the right words),
-    audio (true only when the visitor ticked the box to share the recording; then the same PCM follows)."""
+    audio (true only when the visitor ticked the box to share the recording; then the same PCM follows).
+
+    Only what the visitor confirmed is stored: the corrected text they typed (and the recording, if they ticked the
+    box). The model's original transcript and the hotwords are NOT stored: a visitor who deletes a phone number from
+    the corrected text must be able to trust that it is gone, and the original transcript would still contain it.
+    """
     if feedback is None:
         raise HTTPException(404, '這個功能還沒開放。')
     ip = client_ip(request.headers, request.client.host if request.client else '?')
@@ -585,8 +595,7 @@ async def create_feedback(request: Request):
     folder = time.strftime('data/%Y-%m', time.gmtime())
     record = {
         'id': code, 'time': time.strftime('%Y-%m-%dT%H:%MZ', time.gmtime()), 'model': model_label(S.model),
-        'language': job.params.get('language'), 'hotwords': job.params.get('hotwords', []),
-        'model_text': job.result, 'corrected_text': text,
+        'language': job.params.get('language'), 'corrected_text': text,
         'audio': f'{code}.wav' if with_audio else None, 'audio_seconds': round(job.seconds, 2) if with_audio else None,
         'consent': CONSENT_VERSION if with_audio else None,
     }
