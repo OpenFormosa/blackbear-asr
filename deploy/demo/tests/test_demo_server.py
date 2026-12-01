@@ -99,3 +99,88 @@ def test_metrics_count_finished_jobs():
             assert int(after['blackbear_demo_jobs_done_total']) == int(before['blackbear_demo_jobs_done_total']) + 1
             assert float(after['blackbear_demo_audio_seconds_total']) >= float(before['blackbear_demo_audio_seconds_total']) + 2
     asyncio.run(run())
+
+
+# ------------------------------------------------------------------------------------------------ corrections
+# Start the server with a stand-in for the Hugging Face Hub (tests/mock_hub.py) to run these:
+#   python3 deploy/demo/tests/mock_hub.py 8790 &
+#   HF_ENDPOINT=http://127.0.0.1:8790 BB_FEEDBACK_REPO=OpenFormosa/test BB_FEEDBACK_TOKEN=x BB_FEEDBACK_FLUSH=1 \
+#     BB_FAKE=1 BB_WORKERS=2 python -m uvicorn server:app --app-dir deploy/demo --port 8765 &
+#   BB_DEMO_URL=http://127.0.0.1:8765 BB_MOCK_HUB_URL=http://127.0.0.1:8790 pytest deploy/demo/tests
+HUB = os.environ.get('BB_MOCK_HUB_URL', '')
+needs_hub = pytest.mark.skipif(not HUB, reason='set BB_MOCK_HUB_URL and start the server against tests/mock_hub.py')
+
+
+async def fix(c, job_id, text, audio=b'', ip='10.9.0.1', claim_audio=None):
+    meta = json.dumps({'job': job_id, 'text': text, 'audio': bool(audio) if claim_audio is None else claim_audio}).encode()
+    return await c.post(URL + '/api/feedback', content=len(meta).to_bytes(4, 'little') + meta + audio,
+                        headers={'CF-Connecting-IP': ip, 'Content-Type': 'application/octet-stream'})
+
+
+async def hub_files(c, want: int, timeout=20) -> dict:
+    import base64
+    for _ in range(timeout * 5):
+        files = (await c.get(HUB + '/_mock/files')).json()['files']
+        if len(files) >= want:
+            return {p: base64.b64decode(d) for p, d in files.items()}
+        await asyncio.sleep(.2)
+    raise TimeoutError(f'hub has {len(files)} files, wanted {want}')
+
+
+@needs_hub
+def test_corrections_reach_the_dataset_without_visitor_ip():
+    import io
+    import re
+    import wave
+
+    async def run():
+        async with httpx.AsyncClient(timeout=30) as c:
+            assert (await c.get(URL + '/api/config')).json()['feedback'] is True
+            before = len((await c.get(HUB + '/_mock/files')).json()['files'])
+            a = (await submit(c, '10.9.0.1', seconds=3.)).json()
+            a = await wait_done(c, a['id'])
+            assert (await fix(c, a['id'], a['text'])).status_code == 400                     # nothing corrected
+            assert (await fix(c, a['id'], '對的字', claim_audio=True)).status_code == 400     # says audio, sends none
+            assert (await fix(c, a['id'], '對的字', audio=pcm(2.))).status_code == 400        # not this job's recording
+            assert (await fix(c, 'no-such-job', '對的字')).status_code == 404
+            r = await fix(c, a['id'], '對的字')
+            assert r.status_code == 200 and re.fullmatch(r'[0-9A-F]{4}-[0-9A-F]{4}', r.json()['code']), r.text
+            assert (await fix(c, a['id'], '再改一次')).status_code == 409                      # one correction per job
+
+            b = (await submit(c, '10.9.0.2', seconds=3.)).json()
+            b = await wait_done(c, b['id'])
+            rb = await fix(c, b['id'], '有錄音的修正', audio=pcm(3.), ip='10.9.0.2')        # same PCM the page sent
+            assert rb.status_code == 200, rb.text
+
+            ask = (await submit(c, '10.9.0.3', mode='ask', question='有沒有提到明天？')).json()
+            ask = await wait_done(c, ask['id'])
+            assert (await fix(c, ask['id'], '對的字', ip='10.9.0.3')).status_code == 404      # answers are not transcripts
+
+            files = await hub_files(c, before + 3)
+            ja = next(json.loads(d) for p, d in files.items() if p.endswith(r.json()['code'] + '.json'))
+            jb = next(json.loads(d) for p, d in files.items() if p.endswith(rb.json()['code'] + '.json'))
+            assert ja['model_text'] == a['text'] and ja['corrected_text'] == '對的字' and ja['audio'] is None
+            assert jb['audio'] == rb.json()['code'] + '.wav' and jb['consent'] and jb['audio_seconds'] == 3.0
+            for rec in (ja, jb):
+                assert not any('10.9.0' in str(v) for v in rec.values())                     # no IP in the record
+                assert set(rec) == {'id', 'time', 'model', 'language', 'hotwords', 'model_text', 'corrected_text',
+                                    'audio', 'audio_seconds', 'consent'}
+            wav = next(d for p, d in files.items() if p.endswith(jb['audio']))
+            with wave.open(io.BytesIO(wav)) as w:
+                assert w.getframerate() == 16000 and w.readframes(w.getnframes()) == pcm(3.)
+    asyncio.run(run())
+
+
+@needs_hub
+def test_failed_upload_is_tried_again():
+    async def run():
+        async with httpx.AsyncClient(timeout=30) as c:
+            before = len((await c.get(HUB + '/_mock/files')).json()['files'])
+            await c.post(HUB + '/_mock/fail')
+            j = await wait_done(c, (await submit(c, '10.9.1.1')).json()['id'])
+            assert (await fix(c, j['id'], '重試的修正', ip='10.9.1.1')).status_code == 200
+            await hub_files(c, before + 1)
+            m = (await c.get(URL + '/metrics')).text
+            errors = next(int(x.split()[1]) for x in m.splitlines() if x.startswith('blackbear_demo_correction_upload_errors_total'))
+            assert errors >= 1
+    asyncio.run(run())

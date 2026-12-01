@@ -4,8 +4,8 @@
 #   sudo bash /opt/blackbear-demo/src/deploy/demo/start.sh          # both
 #   sudo bash /opt/blackbear-demo/src/deploy/demo/start.sh demo     # only the demo server
 #   sudo bash /opt/blackbear-demo/src/deploy/demo/start.sh tunnel   # only the tunnel
-# A second argument "ensure" starts only what is not running yet and leaves running copies alone. autostart.sh
-# installs a boot hook that calls "start.sh all ensure", so after a container restart both come back by themselves.
+# A second argument "ensure" starts only what is not running yet and leaves running copies alone. The uptime check
+# (.github/workflows/demo-uptime.yml) calls "start.sh all ensure" over SSH, so after a container restart both come back.
 set -eu
 WHAT="${1:-all}"
 APP=/opt/blackbear-demo

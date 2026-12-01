@@ -94,6 +94,38 @@
 - **自動重新啟動（選用）**：產生一把專用金鑰，公鑰放進 `deploy/demo/restart-key.pub`，私鑰存成 GitHub secret `DEMO_SSH_KEY`，再設定 repo 變數 `DEMO_SSH_TARGET`、`DEMO_SSH_PORT`、`DEMO_SSH_KNOWN_HOSTS`。`install.sh` 會把這把公鑰加進主機，並限制它只能執行上面那行 `start.sh all ensure`，不能開 shell，也不能轉送連線。之後上線檢查發現連不上時，會先自動重新叫起來。
 - **換了新主機**：檔案不會保留，照「部署」重跑一次。
 
+## 使用者修正（選用）
+
+辨識結果下方有「結果不對？幫忙修正」。使用者改好文字送出；也可以自己勾選附上這段錄音（預設不勾）。沒有設定時，這個按鈕不出現，網頁只連到 GitHub issue。
+
+為什麼這樣設計：
+
+- **錄音照樣用完即丟。** 伺服器辨識完就不留錄音。使用者勾選附上錄音時，由瀏覽器把同一段錄音再送一次。伺服器在收件時記下錄音的指紋（SHA-256，只放記憶體），比對相同才收，所以不能拿別段錄音配這筆結果。
+- **防濫用。** 只收「轉成文字」的結果，10 分鐘內、每筆結果一次，同一 IP 每小時 20 次（`BB_FEEDBACK_PER_HOUR`）。要知道工作編號才能送，而編號只有送件的瀏覽器知道。
+- **主機上不落地。** 修正先放記憶體，每 30 秒（`BB_FEEDBACK_FLUSH`）合成一個 commit，傳到私有的 Hugging Face 資料集。檔案都在記憶體裡組好，以 `BytesIO` 交給 `huggingface_hub`，它就走一般 HTTP 上傳；如果給 bytes 或路徑，它會改走 Xet，而 Xet 會在本機留快取。上傳失敗就留在記憶體下次再試（最多 64 MB）。`tests/no_disk_writes.py --with-correction` 會驗證這一段也不寫檔。
+- **紀錄裡沒有 IP。** 每筆修正存成 `data/年-月/代碼.json`，附錄音時多一個同名 `.wav`（16 kHz 單聲道）。
+
+| 欄位 | 內容 |
+| --- | --- |
+| `id` | 回報代碼，例如 `5842-C55B`，使用者撤回時用 |
+| `time` | 送出時間（UTC，只到分鐘） |
+| `model` | 模型（Hub 上的名稱） |
+| `language`、`hotwords` | 使用者選的語言與專有名詞 |
+| `model_text`、`corrected_text` | 模型的結果、使用者改好的文字 |
+| `audio`、`audio_seconds`、`consent` | 錄音檔名、長度、同意文字的版本；沒附錄音時都是 `null` |
+
+**撤回**：使用者把代碼寄到 hello@openformosa.com。刪掉資料集裡那兩個檔案，再用 `HfApi().super_squash_history(repo_id, repo_type="dataset")` 清掉 git 歷史，才算真的刪除。
+
+**設定**（一次）：
+
+1. 在 Hugging Face 建立**私有**資料集 `OpenFormosa/blackbear-asr-feedback`，把 `feedback-dataset-card.md` 放成它的 README。
+2. 建立 fine-grained token，只給這個資料集寫入權限，其他全部不勾。
+3. 主機上：在 `/etc/blackbear-demo.env` 加 `BB_FEEDBACK_REPO=OpenFormosa/blackbear-asr-feedback`，再用下面的指令貼上 token（畫面不顯示、不進 shell 歷史），它會自動重啟 demo：
+   ```bash
+   ssh -t 使用者@主機 sudo bash /opt/blackbear-demo/src/deploy/demo/set-secret.sh BB_FEEDBACK_TOKEN
+   ```
+4. `curl -s localhost:8000/api/config` 應該看到 `"feedback":true`；`/metrics` 的 `blackbear_demo_correction_upload_errors_total` 應該維持 0。
+
 ## Cloudflare 設定（只要做一次）
 
 | 項目 | 位置 | 設定 |
@@ -125,6 +157,16 @@ BB_DEMO_URL=http://127.0.0.1:8765 pytest deploy/demo/tests
 ```
 
 打開 `http://127.0.0.1:8765/` 就是手機版試用頁。
+
+測使用者修正時，用 `tests/mock_hub.py` 假裝成 Hugging Face，不需要 token：
+
+```bash
+python3 deploy/demo/tests/mock_hub.py 8790 &
+HF_ENDPOINT=http://127.0.0.1:8790 BB_FEEDBACK_REPO=OpenFormosa/test BB_FEEDBACK_TOKEN=x BB_FEEDBACK_FLUSH=1 \
+  BB_FAKE=1 BB_WORKERS=2 python -m uvicorn server:app --app-dir deploy/demo --port 8765 &
+BB_DEMO_URL=http://127.0.0.1:8765 BB_MOCK_HUB_URL=http://127.0.0.1:8790 pytest deploy/demo/tests
+python3 deploy/demo/tests/no_disk_writes.py --start      # 也包含附錄音的修正，上傳到假的 Hub
+```
 
 ## Hugging Face Space
 
