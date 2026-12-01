@@ -14,6 +14,7 @@ tests/test_batched_equivalence.py checks all outputs against the reference strea
 zero-lookahead offline_streaming_policy with lm_audio_rate 12.5 is implemented.
 """
 import math
+import warnings
 from dataclasses import dataclass
 import torch
 from torch.nn import functional as F
@@ -101,7 +102,12 @@ class BatchedFrontend:
             y = F.pad(y, (0, max(0, total - y.shape[1])))[:, :total]
             y = y * (torch.arange(total, device=y.device)[None] < plan.n_out[:, None])
             frames = y.unfold(1, win, hop)
-            power = torch.fft.rfft(frames * self.frontend.window.float(), n=win).abs().square()
+            with warnings.catch_warnings():
+                # On Apple MPS, rfft resizes an internal output tensor and PyTorch
+                # emits a deprecation UserWarning. The result is correct (same
+                # transcripts as CPU), so silence only that message (issue #1).
+                warnings.filterwarnings("ignore", message="An output with one or more elements was resized")
+                power = torch.fft.rfft(frames * self.frontend.window.float(), n=win).abs().square()
             mel = (power @ self.frontend.mel_filters.float()).clamp_min(1e-10).log()
             mel = (mel - mel.mean(-1, keepdim=True)) / mel.std(-1, keepdim=True, unbiased=False).clamp_min(1e-5)
             mel = mel * (plan.rep_end < BIG)[:, :, None]
