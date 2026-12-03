@@ -155,6 +155,8 @@ The code in `third_party/mamba_ssm_triton` keeps its original terms (Apache Lice
 
 Compute and research support for this project come from Taipei-1, NTU Speech Lab and NTU SPML Lab. The GPU behind the online demo is donated by [ZaoSeq Technologies](https://zaoseq.com/). Thanks to everyone who opens issues, sends pull requests and joins the discussion.
 
+The full list of people and institutions we thank is on the [OpenFormosa website](https://openformosa.com/community/#thanks).
+
 ## Citation
 
 ```bibtex
