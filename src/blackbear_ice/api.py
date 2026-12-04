@@ -74,19 +74,26 @@ def _common_prefix(a: str, b: str) -> str:
 class BlackBearASR:
     """Greedy decoding through the fine-tuned Barbet, with the repetition guard used for every reported number."""
 
-    def __init__(self, core, device, mlx_lm=None):
+    def __init__(self, core, device, mlx_lm=None, mlx_encoder=None):
         self.core = core; self.device = torch.device(device)
         self.mlx_lm = mlx_lm      # BarbetMLX when decoding on Apple Silicon (decoder='mlx'), else None
+        self.mlx_encoder = mlx_encoder      # MLXEncoder when encoding on Apple Silicon (encoder='mlx'), else None
 
     # ------------------------------------------------------------------ loading
     @classmethod
     def from_pretrained(cls, path_or_repo: str, device: str | None = None, revision: str | None = None, token: str | None = None,
-                        decoder: str = 'torch', mlx_dtype: str = 'bfloat16', mlx_quantize: int | None = 8) -> 'BlackBearASR':
+                        decoder: str = 'torch', mlx_dtype: str = 'bfloat16', mlx_quantize: int | None = 8, encoder: str = 'torch') -> 'BlackBearASR':
         """token: Hugging Face token for the gated repo (default: HF_TOKEN / the cached login)
         decoder: 'torch' (default) or 'mlx' - run the Barbet decoder with MLX on Apple Silicon (pip install mlx). The acoustic
         encoder stays in PyTorch and defaults to the MPS GPU. mlx_dtype / mlx_quantize: weights and activations of the MLX
-        decoder; bfloat16 with 8-bit linear layers by default, mlx_quantize=None keeps them unquantized, 4 is faster but less exact."""
+        decoder; bfloat16 with 8-bit linear layers by default, mlx_quantize=None keeps them unquantized, 4 is faster but less exact.
+        encoder: 'torch' (default) or 'mlx' - also run the acoustic encoder with MLX (needs decoder='mlx'; the PyTorch side then stays on
+        the CPU and nothing runs on MPS). PyTorch MPS keeps a block of GPU memory per distinct input length and never frees it, which
+        grows a long-running process (server) steadily; the MLX encoder does not."""
         if decoder not in ('torch', 'mlx'): raise ValueError("decoder must be 'torch' or 'mlx'")
+        if encoder not in ('torch', 'mlx'): raise ValueError("encoder must be 'torch' or 'mlx'")
+        if encoder == 'mlx' and decoder != 'mlx': raise ValueError("encoder='mlx' needs decoder='mlx'")
+        if encoder == 'mlx' and device is not None and str(device) != 'cpu': raise ValueError("encoder='mlx' keeps the PyTorch side on the CPU: leave device unset or use 'cpu'")
         from safetensors.torch import load_file
         from .checkpoint_loader import load_barbet
         from .config import ICEConfig
@@ -100,6 +107,7 @@ class BlackBearASR:
         meta = json.loads(meta_file.read_text(encoding='utf-8'))
         if device is None:
             device = 'cuda' if torch.cuda.is_available() else ('mps' if decoder == 'mlx' and torch.backends.mps.is_available() else 'cpu')
+            if encoder == 'mlx': device = 'cpu'
         cfg = ICEConfig.load(path / 'encoder_config.yaml')
         lm, tok = load_barbet(path / 'barbet')
         ice = BlackBearICE(cfg, lm, tok)
@@ -116,12 +124,17 @@ class BlackBearASR:
             # The encoder only needs Barbet's token embeddings (instruction conditioner); free the PyTorch decoder layers.
             lm.model.layers = torch.nn.ModuleList()
         core.to(device).eval(); lm.to(device).eval()
-        return cls(core, device, mlx_lm)
+        mlx_encoder = None
+        if encoder == 'mlx':
+            from .mlx_encoder import MLXEncoder, release_torch
+            mlx_encoder = MLXEncoder.from_core(core); release_torch(core)      # the PyTorch encoder, bridge and embeddings are not needed any more
+        return cls(core, device, mlx_lm, mlx_encoder)
 
     # ------------------------------------------------------------------ building blocks
     @torch.no_grad()
     def _audio_embeddings(self, wave: np.ndarray, task: str):
         """int16 16 kHz -> the 12.5 Hz audio embeddings that Barbet reads (one per 80 ms)"""
+        if self.mlx_encoder is not None: return torch.from_numpy(np.array(self.mlx_encoder.encode(wave, task)))
         core = self.core; w = torch.from_numpy(wave)[None]
         with torch.autocast(device_type=self.device.type, dtype=torch.bfloat16, enabled=self.device.type == 'cuda'):
             out = core.encode(w, torch.tensor([w.shape[1]]), SAMPLE_RATE, [task])

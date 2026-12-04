@@ -8,6 +8,7 @@
     python scripts/transcribe.py --ask "這段音訊有沒有提到「老師」？" class.wav
     python scripts/transcribe.py --stream lecture.wav                        # live captions replayed from a file
     python scripts/transcribe.py --decoder mlx audio.wav                     # Apple Silicon: Barbet decoder in MLX (pip install mlx)
+    python scripts/transcribe.py --decoder mlx --encoder mlx audio.wav       # ... and the acoustic encoder too: no PyTorch MPS memory growth
 """
 import argparse, json, sys
 from pathlib import Path
@@ -25,8 +26,10 @@ def main():
     ap.add_argument('--stream', action='store_true'); ap.add_argument('--device')
     ap.add_argument('--decoder', choices=['torch', 'mlx'], default='torch', help='mlx: run the Barbet decoder with MLX on Apple Silicon')
     ap.add_argument('--mlx-quantize', type=int, choices=[0, 4, 8], default=8, help='bits for the MLX decoder linear layers (0 = no quantization)')
+    ap.add_argument('--encoder', choices=['torch', 'mlx'], default='torch', help='mlx: run the acoustic encoder with MLX too (needs --decoder mlx)')
     a = ap.parse_args()
-    asr = BlackBearASR.from_pretrained(a.model, device=a.device, decoder=a.decoder, mlx_quantize=a.mlx_quantize or None)
+    if a.encoder == 'mlx' and a.decoder != 'mlx': ap.error('--encoder mlx needs --decoder mlx')
+    asr = BlackBearASR.from_pretrained(a.model, device=a.device, decoder=a.decoder, mlx_quantize=a.mlx_quantize or None, encoder=a.encoder)
     for path in a.audio:
         if a.stream:
             for ev in asr.stream(path, language=a.language):
