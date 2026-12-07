@@ -14,7 +14,7 @@ from blackbear_ice.api import CHUNK_SECONDS, BlackBearASR, load_audio
 
 def run(asr, wave, incremental, language):
     times, events, t = [], [], time.perf_counter()
-    for ev in asr.stream(wave, language=language, incremental=incremental):
+    for ev in asr.stream(wave, sample_rate=16000, language=language, incremental=incremental):
         now = time.perf_counter(); times.append(now - t); t = now; events.append(ev)
     return times, events
 

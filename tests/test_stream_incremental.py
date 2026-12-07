@@ -4,7 +4,7 @@ import numpy as np
 import torch
 from test_mlx_encoder import reference, speech_like, tiny_model
 
-from blackbear_ice.api import CHUNK_SECONDS, SAMPLE_RATE, BlackBearASR, _IncrementalEncoder
+from blackbear_ice.api import CHUNK_SECONDS, SAMPLE_RATE, BlackBearASR, _forced_start, _IncrementalEncoder
 
 STEP = int(CHUNK_SECONDS * SAMPLE_RATE)
 
@@ -42,7 +42,7 @@ def test_stream_decodes_from_the_committed_text():
     core, *_ = fake_core()
     asr = BlackBearASR.__new__(BlackBearASR)
     asr.core, asr.device, asr.mlx_encoder = core, torch.device('cpu'), None
-    partials = iter(['今天', '今天天氣', '今天天氣很好', '今天天氣很好我們'])
+    partials = iter(['今天', '今天天氣，', '今天天氣，很好', '今天天氣，很好我們', '今天天氣，很好我們去'])
     seen = []
 
     def decode(audio, instruction, max_new_tokens=448, answer=''):
@@ -50,8 +50,13 @@ def test_stream_decodes_from_the_committed_text():
         return next(partials, '今天天氣很好，我們走。')
 
     asr._decode = decode
-    events = list(asr.stream(speech_like(4 * CHUNK_SECONDS + .2), sample_rate=SAMPLE_RATE))
-    assert [n for n, _ in seen[:4]] == [8, 16, 24, 32]           # 12.5 Hz embeddings of all audio so far, one step at a time
-    assert [a for _, a in seen[:4]] == ['', '', '今天', '今天天氣']   # each partial starts from the text committed so far
-    assert seen[-1] == (seen[-1][0], '') and seen[-1][0] > 32     # the final transcript reads everything, nothing forced
+    events = list(asr.stream(speech_like(5 * CHUNK_SECONDS + .2), sample_rate=SAMPLE_RATE))
+    assert [n for n, _ in seen[:5]] == [8, 16, 24, 32, 40]           # 12.5 Hz embeddings of all audio so far, one step at a time
+    assert [a for _, a in seen[:5]] == ['', '', '', '', '今天天氣，']   # forced start: committed text up to its last punctuation mark
+    assert seen[-1] == (seen[-1][0], '') and seen[-1][0] > 40     # the final transcript reads everything, nothing forced
     assert events[-1]['final'] == '今天天氣很好，我們走。'
+
+
+def test_forced_start_stops_at_the_last_punctuation_mark():
+    assert _forced_start('') == '' and _forced_start('今天天氣') == ''
+    assert _forced_start('今天天氣，很好。我們去圖') == '今天天氣，很好。'

@@ -97,6 +97,16 @@ def _join_answer(answer: str, generated: str) -> str:
     return (answer + generated).strip() if answer else generated.strip()
 
 
+def _forced_start(committed: str) -> str:
+    """The part of the committed text a partial is forced to start with: up to its last punctuation mark.  Forcing text that ends
+    inside a word splits it into tokens the model never writes (「圖」 + 「書館」 instead of 「圖書館」), and the model then skips or
+    garbles the rest of the word.  The words after the last mark are written again by the model; they still have to agree with
+    the committed text before anything more is committed (_extend_committed)."""
+    for i in range(len(committed) - 1, -1, -1):
+        if unicodedata.category(committed[i])[0] == 'P': return committed[:i + 1]
+    return ''
+
+
 class _IncrementalEncoder:
     """Encodes each new piece of a live recording once (#22).  The acoustic encoder is chunk-causal, so its stateful reference path
     (encoder.ICEEncoder.encode_chunk) gives the embeddings of all audio so far without re-encoding the past: the cost of a 640 ms
@@ -264,7 +274,7 @@ class BlackBearASR:
         offline transcript is the final result; it can differ slightly from the committed text (punctuation, a corrected word).
         Yields {'committed', 'partial', 'final'}; 'final' is set only on the last event.
         Cost (#22): each 640 ms of audio is encoded once (the encoder is chunk-causal and keeps its state), and each partial starts from
-        the committed text, so only the uncommitted rest is generated; the time of a step no longer grows with the recording.
+        the committed text up to its last punctuation mark, so only the rest is generated; the time of a step no longer grows with the recording.
         incremental=False re-encodes all audio so far at every step and rewrites the whole partial (the behaviour before #22);
         encoder='mlx' always works that way."""
         task = LANGUAGE_TASK[language]; step = int(CHUNK_SECONDS * SAMPLE_RATE)
@@ -277,7 +287,7 @@ class BlackBearASR:
             while len(buf) - done >= step:
                 if inc is not None:
                     emb = inc.push(buf[done:done + step]); buf = buf[done + step:]; done = 0
-                    part = self._decode(emb, STREAM, 160, answer=committed)
+                    part = self._decode(emb, STREAM, 160, answer=_forced_start(committed))
                 else:
                     done += step
                     part = self._decode(self._audio_embeddings(buf[:done], task), STREAM, 160)
