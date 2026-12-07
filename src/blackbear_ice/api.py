@@ -22,6 +22,7 @@ The release folder holds:
 from __future__ import annotations
 
 import json
+import unicodedata
 from pathlib import Path
 from typing import Iterable, Iterator
 
@@ -65,10 +66,30 @@ def _mostly_latin(text: str) -> bool:
     return any(c.isalpha() for c in text) and not any('\u3400' <= c <= '\u9fff' or '\uf900' <= c <= '\ufaff' for c in text)
 
 
-def _common_prefix(a: str, b: str) -> str:
-    n = 0
-    while n < min(len(a), len(b)) and a[n] == b[n]: n += 1
-    return a[:n]
+def _content(text: str) -> list[tuple[str, int]]:
+    """(normalized character, index in text) for every character that is not punctuation or space.  NFKC folds full / half width,
+    and Latin letters are lower-cased, so '，' vs '.' or 'ＡＩ' vs 'ai' do not count as a disagreement."""
+    out = []
+    for i, ch in enumerate(text):
+        if ch.isspace() or unicodedata.category(ch)[0] in 'PZ': continue
+        for c in unicodedata.normalize('NFKC', ch).lower():
+            if not (c.isspace() or unicodedata.category(c)[0] in 'PZ'): out.append((c, i))
+    return out
+
+
+def _extend_committed(committed: str, prev: str, part: str) -> str:
+    """Local agreement that ignores punctuation, spacing and width (#23).  The two partials agree on their first k content characters;
+    committed grows to cover them, appending part's own text (punctuation included) after what is already committed.  Committed text is
+    never rewritten: if its content no longer matches the start of part (a word changed), nothing is added."""
+    a, b = _content(prev), _content(part)
+    k = 0
+    while k < min(len(a), len(b)) and a[k][0] == b[k][0]: k += 1
+    c = _content(committed)
+    if k <= len(c) or [x for x, _ in c] != [x for x, _ in b[:len(c)]]: return committed
+    start = b[len(c) - 1][1] + 1 if c else 0      # part's own punctuation after the committed text is kept ...
+    if committed and not _content(committed[-1]):   # ... unless committed already ends with punctuation
+        while start < len(part) and not _content(part[start]): start += 1
+    return committed + part[start:b[k - 1][1] + 1]
 
 
 class BlackBearASR:
@@ -208,8 +229,7 @@ class BlackBearASR:
                 done += step
                 part = self._decode(self._audio_embeddings(buf[:done], task), STREAM, 160)
                 if language in ('zh', 'nan', 'hak') and _mostly_latin(part): part = ''   # early partials of very short input can drift into English
-                agree = _common_prefix(prev, part)
-                if len(agree) > len(committed) and agree.startswith(committed): committed = agree
+                committed = _extend_committed(committed, prev, part)
                 prev = part
                 yield {'committed': committed, 'partial': part, 'final': None}
         full = self._decode(self._audio_embeddings(buf, task), TRANSCRIBE[task]) if len(buf) else NO_SPEECH
