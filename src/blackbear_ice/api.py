@@ -112,13 +112,16 @@ class _IncrementalEncoder:
     (encoder.ICEEncoder.encode_chunk) gives the embeddings of all audio so far without re-encoding the past: the cost of a 640 ms
     step no longer grows with the length of the recording."""
 
-    def __init__(self, core, task: str, device):
+    def __init__(self, core, task: str, device, modules=None):
+        """modules: (encoder, bridge) to run instead of core's, e.g. CPU copies (see BlackBearASR._stream_modules)"""
         from .training.text import TASKS
         from .types import InstructionState
         text, controls = TASKS[task]
-        with torch.no_grad(): tokens = core.conditioner(text or '', controls).acoustic_tokens
+        self.encoder, self.bridge = modules or (core.encoder, core.bridge)
+        dev = next(self.encoder.parameters()).device
+        with torch.no_grad(): tokens = core.conditioner(text or '', controls).acoustic_tokens.to(dev)
         self.instruction = InstructionState(tokens, None, {}, task, '')
-        self.encoder, self.bridge, self.device = core.encoder, core.bridge, device
+        self.device, self.out_device = dev, torch.device(device)
         self.state = self.encoder.initial_state(SAMPLE_RATE); self.parts = []
 
     @torch.no_grad()
@@ -127,9 +130,9 @@ class _IncrementalEncoder:
         x = torch.from_numpy(np.asarray(wave, dtype=np.int16)).to(self.device).float() / 32768.
         for chunk in self.encoder.encode_chunk(x, self.state, self.instruction, final):
             if chunk.h12.values.shape[1]: self.parts.append(self.bridge.layers(chunk.h12.values) * self.bridge.scale)
-        if not self.parts: return torch.zeros(1, 0, self.bridge.layers[-1].out_features, device=self.device)
+        if not self.parts: return torch.zeros(1, 0, self.bridge.layers[-1].out_features, device=self.out_device)
         if len(self.parts) > 1: self.parts = [torch.cat(self.parts, 1)]
-        return self.parts[0]
+        return self.parts[0].to(self.out_device)
 
 
 class BlackBearASR:
@@ -266,6 +269,15 @@ class BlackBearASR:
         task = 'qa_speech' if ('有沒有提到' in question or '是否出現' in question) else 'describe'
         return self._decode(self._audio_embeddings(load_audio(audio, sample_rate), task), question, max_new_tokens)
 
+    def _stream_modules(self):
+        """On Apple MPS the step-by-step encoder runs many small operations, which is slower there than on the CPU (Mac test of #22:
+        real-time factor 1.34 on MPS, 0.84 on the CPU).  So it runs on a CPU copy of the encoder and bridge, made once."""
+        if self.device.type != 'mps': return None
+        if getattr(self, '_cpu_stream', None) is None:
+            import copy
+            self._cpu_stream = (copy.deepcopy(self.core.encoder).float().cpu().eval(), copy.deepcopy(self.core.bridge).float().cpu().eval())
+        return self._cpu_stream
+
     def stream(self, audio, sample_rate: int | None = None, language: str = 'zh', chunks: Iterable[np.ndarray] | None = None,
                incremental: bool = True) -> Iterator[dict]:
         """Live captions.  Feed a whole recording (it is replayed chunk by chunk) or an iterator of int16 16 kHz chunks of any size.
@@ -280,7 +292,7 @@ class BlackBearASR:
         task = LANGUAGE_TASK[language]; step = int(CHUNK_SECONDS * SAMPLE_RATE)
         if chunks is None:
             wave = load_audio(audio, sample_rate); chunks = (wave[i:i + step] for i in range(0, len(wave), step))
-        inc = _IncrementalEncoder(self.core, task, self.device) if incremental and self.mlx_encoder is None else None
+        inc = _IncrementalEncoder(self.core, task, self.device, self._stream_modules()) if incremental and self.mlx_encoder is None else None
         buf = np.zeros(0, dtype=np.int16); done = 0; committed = prev = ''
         for c in chunks:
             buf = np.concatenate([buf, np.asarray(c, dtype=np.int16)])
