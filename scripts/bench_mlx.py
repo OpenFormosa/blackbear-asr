@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Compare the PyTorch and MLX Barbet decoders on Apple Silicon: speed and identical output.
+"""Compare the PyTorch and MLX Barbet decoders and the MLX encoder on Apple Silicon: speed and identical output.
 
     python scripts/bench_mlx.py a.wav b.wav ...  [--model OpenFormosa/blackbear-asr] [--torch-device mps]
 
 Runs every file through the PyTorch decoder first (the reference), then the MLX decoder in
-bfloat16, bfloat16 + int8 and bfloat16 + int4, and prints per-run median encode / decode times
-and how many transcripts are identical to the reference.
+bfloat16, bfloat16 + int8 and bfloat16 + int4 (PyTorch encoder on MPS), then bfloat16 + int8 with the MLX
+encoder as well, and prints per-run median encode / decode times and how many transcripts are identical to
+the reference.  (Memory over many recordings: scripts/bench_mlx_memory.py.)
 """
 import argparse, gc, statistics, sys, time
 from pathlib import Path
@@ -38,6 +39,7 @@ def main():
     configs = [('torch fp32', dict(decoder='torch', device=a.torch_device))]
     for name, q in (('mlx bf16', None), ('mlx bf16+int8', 8), ('mlx bf16+int4', 4)):
         configs.append((name, dict(decoder='mlx', mlx_quantize=q)))
+    configs.append(('mlx bf16+int8, mlx enc', dict(decoder='mlx', encoder='mlx')))
     ref = None
     print(f'{len(waves)} files, median {secs:.1f} s of audio each')
     for name, kw in configs:
@@ -47,7 +49,7 @@ def main():
         enc, dec, texts = run(asr, waves, sync)
         ref = ref or texts
         same = sum(x == y for x, y in zip(texts, ref))
-        print(f'{name:<15} encoder ({asr.device.type}) {enc * 1000:6.0f} ms   decoder {dec * 1000:6.0f} ms   '
+        print(f'{name:<22} encoder ({"mlx" if asr.mlx_encoder else asr.device.type}) {enc * 1000:6.0f} ms   decoder {dec * 1000:6.0f} ms   '
               f'identical to reference {same}/{len(texts)}', flush=True)
         for x, y, p in zip(texts, ref, a.audio):
             if x != y: print(f'    {Path(p).name}: {x}  | reference: {y}')
