@@ -116,7 +116,6 @@ BlackBear-ASR 是一個開源的語音辨識模型。它把臺灣國語和臺語
 
 ## 致謝
 
-本專案的運算資源來自與合作夥伴 ASUS 共同運用的臺北一號（Taipei-1）。臺大語音實驗室（NTU Speech Lab）與 NTU SPML Lab 等學術研究單位、公部門與企業也支持這些工作。
+致謝請見 [OpenFormosa 官網致謝區](https://openformosa.com/community/#thanks)。
 BlackBear-ASR 屬於 OpenFormosa 社群。歡迎回報問題、分享使用情境，或一起改進它。
 
-完整的致謝名單請見 [OpenFormosa 官網致謝區](https://openformosa.com/community/#thanks)。
