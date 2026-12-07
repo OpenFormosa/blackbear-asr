@@ -92,6 +92,36 @@ def _extend_committed(committed: str, prev: str, part: str) -> str:
     return committed + part[start:b[k - 1][1] + 1]
 
 
+def _join_answer(answer: str, generated: str) -> str:
+    """forced start + generated rest; with no forced start this is the plain decoded text, stripped as before"""
+    return (answer + generated).strip() if answer else generated.strip()
+
+
+class _IncrementalEncoder:
+    """Encodes each new piece of a live recording once (#22).  The acoustic encoder is chunk-causal, so its stateful reference path
+    (encoder.ICEEncoder.encode_chunk) gives the embeddings of all audio so far without re-encoding the past: the cost of a 640 ms
+    step no longer grows with the length of the recording."""
+
+    def __init__(self, core, task: str, device):
+        from .training.text import TASKS
+        from .types import InstructionState
+        text, controls = TASKS[task]
+        with torch.no_grad(): tokens = core.conditioner(text or '', controls).acoustic_tokens
+        self.instruction = InstructionState(tokens, None, {}, task, '')
+        self.encoder, self.bridge, self.device = core.encoder, core.bridge, device
+        self.state = self.encoder.initial_state(SAMPLE_RATE); self.parts = []
+
+    @torch.no_grad()
+    def push(self, wave: np.ndarray, final: bool = False) -> torch.Tensor:
+        """int16 16 kHz samples that follow the previous push -> audio embeddings of everything pushed so far, [1, n, lm_dim]"""
+        x = torch.from_numpy(np.asarray(wave, dtype=np.int16)).to(self.device).float() / 32768.
+        for chunk in self.encoder.encode_chunk(x, self.state, self.instruction, final):
+            if chunk.h12.values.shape[1]: self.parts.append(self.bridge.layers(chunk.h12.values) * self.bridge.scale)
+        if not self.parts: return torch.zeros(1, 0, self.bridge.layers[-1].out_features, device=self.device)
+        if len(self.parts) > 1: self.parts = [torch.cat(self.parts, 1)]
+        return self.parts[0]
+
+
 class BlackBearASR:
     """Greedy decoding through the fine-tuned Barbet, with the repetition guard used for every reported number."""
 
@@ -162,12 +192,14 @@ class BlackBearASR:
             return core.bridge.layers(out['h12'][:, :int(out['n12'][0])]) * core.bridge.scale
 
     @torch.no_grad()
-    def _decode(self, audio, instruction: str, max_new_tokens: int = 448, loop_guard: bool = True) -> str:
+    def _decode(self, audio, instruction: str, max_new_tokens: int = 448, loop_guard: bool = True, answer: str = '') -> str:
+        """answer: text the reply is forced to start with (stream() passes the committed text, so only the rest is generated)"""
         from .training.twtrain import loops
-        if self.mlx_lm is not None: return self._decode_mlx(audio, instruction, max_new_tokens, loop_guard)
+        if self.mlx_lm is not None: return self._decode_mlx(audio, instruction, max_new_tokens, loop_guard, answer)
         core = self.core; lm, tok = core.ice.barbet, core.ice.tokenizer; emb = lm.model.embed_tokens; dev = emb.weight.device
         with torch.autocast(device_type=self.device.type, dtype=torch.bfloat16, enabled=self.device.type == 'cuda'):
-            pre = emb(torch.tensor([core.prefix(instruction)], device=dev)); suf = emb(torch.tensor([core.suffix], device=dev))
+            pre = emb(torch.tensor([core.prefix(instruction)], device=dev))
+            suf = emb(torch.tensor([core.suffix + tok.encode(answer, add_special_tokens=False)], device=dev))
             values = torch.cat([pre, audio.to(pre.dtype), suf], 1); cache = None; ids = []
             for _ in range(max_new_tokens):
                 res = lm.model(inputs_embeds=values, past_key_values=cache, use_cache=True, return_dict=True)
@@ -177,14 +209,14 @@ class BlackBearASR:
                 ids.append(t); values = emb(torch.tensor([[t]], device=dev))
                 loop = loops(ids) if loop_guard else None
                 if loop: ids = ids[:len(ids) - loop[0] * (loop[1] - 1)]; break
-        return tok.decode(ids, skip_special_tokens=True).strip()
+        return _join_answer(answer, tok.decode(ids, skip_special_tokens=True))
 
-    def _decode_mlx(self, audio, instruction: str, max_new_tokens: int, loop_guard: bool) -> str:
+    def _decode_mlx(self, audio, instruction: str, max_new_tokens: int, loop_guard: bool, answer: str = '') -> str:
         """Same greedy loop and repetition guard as _decode, with Barbet running in MLX."""
         import mlx.core as mx
         from .training.twtrain import loops
         core = self.core; tok = core.ice.tokenizer; m = self.mlx_lm
-        pre = m.embed_tokens(mx.array([core.prefix(instruction)])); suf = m.embed_tokens(mx.array([core.suffix]))
+        pre = m.embed_tokens(mx.array([core.prefix(instruction)])); suf = m.embed_tokens(mx.array([core.suffix + tok.encode(answer, add_special_tokens=False)]))
         a = mx.array(audio.detach().float().cpu().numpy()).astype(pre.dtype)
         cache = m.make_cache(); n = len(tok)
         hidden = m(mx.concatenate([pre, a, suf], axis=1), cache)[:, -1]
@@ -196,7 +228,7 @@ class BlackBearASR:
             loop = loops(ids) if loop_guard else None
             if loop: ids = ids[:len(ids) - loop[0] * (loop[1] - 1)]; break
             hidden = m(m.embed_tokens(mx.array([[t]])), cache)[:, -1]
-        return tok.decode(ids, skip_special_tokens=True).strip()
+        return _join_answer(answer, tok.decode(ids, skip_special_tokens=True))
 
     # ------------------------------------------------------------------ public API
     def transcribe(self, audio, sample_rate: int | None = None, language: str = 'zh', hotwords: Iterable[str] | None = None,
@@ -224,27 +256,39 @@ class BlackBearASR:
         task = 'qa_speech' if ('有沒有提到' in question or '是否出現' in question) else 'describe'
         return self._decode(self._audio_embeddings(load_audio(audio, sample_rate), task), question, max_new_tokens)
 
-    def stream(self, audio, sample_rate: int | None = None, language: str = 'zh', chunks: Iterable[np.ndarray] | None = None) -> Iterator[dict]:
+    def stream(self, audio, sample_rate: int | None = None, language: str = 'zh', chunks: Iterable[np.ndarray] | None = None,
+               incremental: bool = True) -> Iterator[dict]:
         """Live captions.  Feed a whole recording (it is replayed chunk by chunk) or an iterator of int16 16 kHz chunks of any size.
         After every 640 ms the model writes a partial transcript; text that two consecutive partials agree on is committed and never
         revised while audio keeps coming (local agreement).  When the input ends, the whole recording is transcribed once more and that
         offline transcript is the final result; it can differ slightly from the committed text (punctuation, a corrected word).
         Yields {'committed', 'partial', 'final'}; 'final' is set only on the last event.
-        Cost: every chunk re-encodes the audio so far, so this simple loop suits recordings up to a few minutes; the encoder is
-        chunk-causal, so the result equals a true incremental encoder."""
+        Cost (#22): each 640 ms of audio is encoded once (the encoder is chunk-causal and keeps its state), and each partial starts from
+        the committed text, so only the uncommitted rest is generated; the time of a step no longer grows with the recording.
+        incremental=False re-encodes all audio so far at every step and rewrites the whole partial (the behaviour before #22);
+        encoder='mlx' always works that way."""
         task = LANGUAGE_TASK[language]; step = int(CHUNK_SECONDS * SAMPLE_RATE)
         if chunks is None:
             wave = load_audio(audio, sample_rate); chunks = (wave[i:i + step] for i in range(0, len(wave), step))
+        inc = _IncrementalEncoder(self.core, task, self.device) if incremental and self.mlx_encoder is None else None
         buf = np.zeros(0, dtype=np.int16); done = 0; committed = prev = ''
         for c in chunks:
             buf = np.concatenate([buf, np.asarray(c, dtype=np.int16)])
             while len(buf) - done >= step:
-                done += step
-                part = self._decode(self._audio_embeddings(buf[:done], task), STREAM, 160)
+                if inc is not None:
+                    emb = inc.push(buf[done:done + step]); buf = buf[done + step:]; done = 0
+                    part = self._decode(emb, STREAM, 160, answer=committed)
+                else:
+                    done += step
+                    part = self._decode(self._audio_embeddings(buf[:done], task), STREAM, 160)
                 if language in ('zh', 'nan', 'hak') and _mostly_latin(part): part = ''   # early partials of very short input can drift into English
                 committed = _extend_committed(committed, prev, part)
                 prev = part
                 yield {'committed': committed, 'partial': part, 'final': None}
-        full = self._decode(self._audio_embeddings(buf, task), TRANSCRIBE[task]) if len(buf) else NO_SPEECH
+        if inc is not None:
+            emb = inc.push(buf, final=True)
+            full = self._decode(emb, TRANSCRIBE[task]) if inc.state.frontend.seen_samples else NO_SPEECH
+        else:
+            full = self._decode(self._audio_embeddings(buf, task), TRANSCRIBE[task]) if len(buf) else NO_SPEECH
         final = full    # splicing committed + offline duplicated text whenever they disagreed on punctuation or a word
         yield {'committed': final, 'partial': '', 'final': final}

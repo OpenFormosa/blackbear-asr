@@ -30,7 +30,8 @@ def _fake(partials, final):
     asr = BlackBearASR.__new__(BlackBearASR)
     seq = iter(partials)
     asr._audio_embeddings = lambda wave, task: None
-    asr._decode = lambda audio, instruction, max_new_tokens=448: next(seq, final)
+    asr.mlx_encoder = None
+    asr._decode = lambda audio, instruction, max_new_tokens=448, answer='': next(seq, final)
     return asr
 
 
@@ -38,7 +39,7 @@ def test_stream_keeps_advancing_and_only_appends():
     partials = ['今天', '今天天氣，', '今天天氣。很好', '今天天氣，很好我們', '今天天氣。很好，我們去公園']
     asr = _fake(partials, '今天天氣很好，我們去公園。')
     wave = np.zeros(int(CHUNK_SECONDS * SAMPLE_RATE) * len(partials), dtype=np.int16)
-    events = list(asr.stream(wave, sample_rate=SAMPLE_RATE))
+    events = list(asr.stream(wave, sample_rate=SAMPLE_RATE, incremental=False))
     committed = [e['committed'] for e in events[:-1]]
     assert committed == ['', '今天', '今天天氣', '今天天氣，很好', '今天天氣，很好，我們']
     for a, b in zip(committed, committed[1:]):
