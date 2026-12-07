@@ -38,20 +38,21 @@ class StatefulResampler:
         if not ids.numel():
             s.finished=final
             return x.new_empty(0),torch.empty(0,2,dtype=torch.long,device=x.device)
-        pos=ids.double()*self.src/self.dst
+        # Filter positions and weights in float64 on the CPU (Apple MPS has no float64), then moved to the audio's device.
+        pos=ids.cpu().double()*self.src/self.dst
         center=torch.floor(pos).long()
-        offsets=torch.arange(-self.radius+1,self.radius+1,device=x.device)
+        offsets=torch.arange(-self.radius+1,self.radius+1)
         idx=center[:,None]+offsets
         distance=pos[:,None]-idx
         cutoff=0.95*min(1.,self.dst/self.src)
         weights=cutoff*torch.sinc(distance*cutoff)*(.5+.5*torch.cos(math.pi*distance/self.radius))
         weights=weights*(distance.abs()<self.radius)
-        weights=weights/weights.sum(-1,keepdim=True)
+        weights=(weights/weights.sum(-1,keepdim=True)).float().to(x.device); idx=idx.to(x.device)
         valid=(idx>=0)&(idx<s.seen)
         local=(idx-s.offset).clamp(0,max(0,s.buffer.numel()-1))
         values=(s.buffer[local]*valid*weights.float()).sum(-1)
         left=((idx[:,0].clamp_min(0)*self.dst)//self.src).long()
-        right=torch.ceil((idx[:,-1]+1).clamp_max(s.seen).double()*self.dst/self.src).long()
+        right=torch.ceil((idx[:,-1]+1).clamp_max(s.seen).cpu().double()*self.dst/self.src).long().to(x.device)
         support=torch.stack([left,right],-1)
         s.next_output=count
         retain=max(0,math.floor(count*self.src/self.dst)-self.radius)
