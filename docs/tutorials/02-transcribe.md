@@ -5,7 +5,7 @@
 ## 1. 準備錄音
 
 任何常見格式都可以（wav、flac、mp3 需要系統有 libsndfile 支援 mp3）。取樣率不限，程式會自動轉成 16 kHz 單聲道。
-**一段建議不超過 30 秒。** 模型是用 30 秒以內的片段訓練的，更長的錄音請先切段（見文末）。
+模型是用 30 秒以內的片段訓練的。超過 30 秒的錄音，程式會自動在停頓處切成 25 秒以內的段落再轉寫（見文末）。
 
 ## 2. 用指令列
 
@@ -53,18 +53,32 @@ print(asr.transcribe(wave, sample_rate=sr))
 
 ## 6. 長錄音怎麼辦
 
-模型一次看 30 秒最穩定。長錄音可以在靜音處切段，再逐段轉寫：
+直接交給 `transcribe()` 就好。超過 30 秒時，程式會在停頓處切成 25 秒以內的段落，逐段轉寫後接起來；沒有人聲的段落會略過。
 
 ```python
-import numpy as np, soundfile as sf
-from blackbear_ice.api import load_audio
-
-wave = load_audio("lecture.wav")            # int16，16 kHz
-step = 25 * 16000                           # 每段 25 秒
-texts = [asr.transcribe(wave[i:i + step], sample_rate=16000) for i in range(0, len(wave), step)]
-print("".join(t for t in texts if t != "（沒有語音）"))
+print(asr.transcribe("lecture.wav"))                    # 整場的文字
+for s in asr.segments("lecture.wav"):                   # 每一段和它的時間
+    print(f"{s['start']:.1f}–{s['end']:.1f} 秒：{s['text']}")
 ```
 
-固定長度切段可能切在一個字的中間。準確度要求高時，建議先用語音活動偵測（VAD）在停頓處切。
+怎麼切：在每段的第 10 到 25 秒之間，找最安靜的 300 毫秒切開，兩邊各多留 0.2 秒，避免切到字。
+這個做法不需要另外安裝語音活動偵測（VAD）。想要更細的控制（例如只轉寫有人聲的部分），可以自己用 VAD 切好，再逐段交給 `transcribe()`。
+
+## 7. 小聲、遠距離的錄音
+
+手機放在座位上錄課，這類錄音音量很小，雜音相對大。可以先做音量正規化（需要安裝 [ffmpeg](https://ffmpeg.org)）：
+
+```python
+asr.transcribe("class.wav", normalize=True)
+```
+
+```bash
+python scripts/transcribe.py --normalize --segments class.wav
+```
+
+一位使用者在 26 分鐘的課堂錄音上比較了幾種前處理：只做音量正規化最好。再加一道降噪反而略差（可能把遠處的子音一起削掉）；人聲分離（Demucs）沒有更好，重複的段落反而最多。
+近距離收音的錄音不需要這一步，發布時的數字也都沒有用它，所以預設是關閉的。
+
+真正影響最大的是錄音端：手機放講台或靠近說話的人，問答時請發問的人靠近麥克風。
 
 下一步：[第 3 步：用指令控制輸出](03-instructions.md)

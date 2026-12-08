@@ -6,6 +6,8 @@
     asr.transcribe("audio.wav", language="nan")                          # Taiwanese Hokkien -> Mandarin-character subtitles
     asr.transcribe("audio.wav", hotwords=["台積電", "黃仁勳"])            # words that may occur
     asr.transcribe("audio.wav", draft="另一個辨識器的輸出")                # correct a draft against the audio
+    asr.transcribe("lecture.wav")                                        # longer than 30 s: cut at pauses into <= 25 s windows
+    asr.segments("lecture.wav")                                          # the same, with the time of every window
     asr.ask("audio.wav", "這段音訊有沒有提到「老師」？")                    # free question about the recording
     for event in asr.stream("audio.wav"): print(event)                   # live captions, one event per 640 ms chunk
 
@@ -22,7 +24,9 @@ The release folder holds:
 from __future__ import annotations
 
 import json
+import subprocess
 import unicodedata
+import warnings
 from pathlib import Path
 from typing import Iterable, Iterator
 
@@ -41,6 +45,13 @@ STREAM = '（即時字幕）請寫出到目前為止聽到的內容。'
 NO_SPEECH = '（沒有語音）'
 SAMPLE_RATE = 16000          # what the model is fed; other rates are resampled first
 CHUNK_SECONDS = 0.64         # the encoder works in 640 ms chunks without look-ahead
+SINGLE_PASS_SECONDS = 30.0   # the model was trained on windows of at most 30 s; longer input is cut first (see split_at_pauses)
+WINDOW_SECONDS = 25.0        # target window length for long input: the length the documentation always recommended
+WINDOW_PAD = 0.2             # seconds of audio added on both sides of a window, so a cut never clips a syllable
+HOTWORD_LIST_MAX = 7         # training lists held 2-7 words (training/tasks.py: 1-3 true words + 1-4 distractors)
+# Loudness normalization of the field notes (2026-12-08 lecture recording, phone on a desk, about -40 dB): the best of the
+# preprocessing variants tried.  Adding afftdn denoising after it was slightly worse, Demucs vocal separation gave the most loops.
+LOUDNORM_FILTER = 'highpass=f=70,dynaudnorm=f=250:g=15:p=0.9:m=20,alimiter=limit=0.95'
 
 
 def load_audio(audio, sample_rate: int | None = None) -> np.ndarray:
@@ -59,6 +70,47 @@ def load_audio(audio, sample_rate: int | None = None) -> np.ndarray:
         from scipy.signal import resample_poly
         g = gcd(int(sample_rate), SAMPLE_RATE); audio = resample_poly(audio, SAMPLE_RATE // g, int(sample_rate) // g).astype(np.float32)
     return (np.clip(audio, -1., 1.) * 32767.).astype(np.int16)
+
+
+def normalize_loudness(wave: np.ndarray, ffmpeg: str = 'ffmpeg') -> np.ndarray:
+    """int16 16 kHz -> the same audio after ffmpeg's dynamic loudness normalization (LOUDNORM_FILTER).  Opt-in: it helped a quiet,
+    far-field lecture recording; on close-talk audio it is not needed, and no reported number used it.  Needs ffmpeg on the PATH."""
+    cmd = [ffmpeg, '-hide_banner', '-loglevel', 'error', '-f', 's16le', '-ar', str(SAMPLE_RATE), '-ac', '1', '-i', 'pipe:0',
+           '-af', LOUDNORM_FILTER, '-f', 's16le', '-ar', str(SAMPLE_RATE), '-ac', '1', 'pipe:1']
+    try: out = subprocess.run(cmd, input=np.asarray(wave, dtype='<i2').tobytes(), capture_output=True, check=True).stdout
+    except FileNotFoundError: raise RuntimeError('normalize=True needs ffmpeg (https://ffmpeg.org) on the PATH') from None
+    return np.frombuffer(out, dtype='<i2').astype(np.int16)
+
+
+def split_at_pauses(wave: np.ndarray, window: float = WINDOW_SECONDS, min_window: float = 10.0) -> list[tuple[int, int]]:
+    """Cut a long int16 16 kHz recording into windows of at most `window` seconds, each ending at a pause.
+    Inside the part of each window between `min_window` and `window` seconds, the cut goes to the middle of the quietest 300 ms
+    (lowest RMS energy).  No threshold is needed: on any recording the gap between two words is quieter than the words.  Windows
+    that hold only silence are left in: the model answers （沒有語音） for them, and transcribe() drops that answer.
+    Returns (start, end) sample indices that cover the whole recording without overlap."""
+    n = len(wave); size = int(window * SAMPLE_RATE)
+    if n <= size: return [(0, n)]
+    hop = SAMPLE_RATE // 100                                     # 10 ms frames
+    x = wave[:n // hop * hop].astype(np.float32).reshape(-1, hop)
+    energy = np.convolve((x * x).mean(1), np.ones(30) / 30, mode='same')     # 300 ms moving average
+    out = []; start = 0
+    while n - start > size:
+        lo, hi = (start + int(min_window * SAMPLE_RATE)) // hop, (start + size) // hop
+        cut = (lo + int(np.argmin(energy[lo:hi]))) * hop if hi > lo else start + size
+        out.append((start, cut)); start = cut
+    out.append((start, n))
+    return out
+
+
+def _check_hotwords(words: list[str]) -> None:
+    """Warnings from the field notes: the model writes what the list suggests, even when the recording says something else."""
+    if any(any(c.isdigit() for c in unicodedata.normalize('NFKC', w)) or any(c in '〇零一二三四五六七八九十百千萬' for c in w) and
+           any(c in '度歲年月日號點秒' for c in w) for w in words):
+        warnings.warn('hotwords contain a number: the model tends to write the number from the list instead of the one spoken. '
+                      'Keep numbers out of hotwords, and check every number against a run without hotwords.', stacklevel=3)
+    if len(words) > HOTWORD_LIST_MAX:
+        warnings.warn(f'{len(words)} hotwords: training used lists of at most {HOTWORD_LIST_MAX}. Longer lists insert more listed '
+                      'words that were not spoken; give each window only the words of its own topic.', stacklevel=3)
 
 
 def _mostly_latin(text: str) -> bool:
@@ -246,21 +298,56 @@ class BlackBearASR:
     # ------------------------------------------------------------------ public API
     def transcribe(self, audio, sample_rate: int | None = None, language: str = 'zh', hotwords: Iterable[str] | None = None,
                    draft: str | None = None, punctuation: bool = True, json_output: bool = False, instruction: str | None = None,
-                   max_new_tokens: int = 448) -> str:
+                   max_new_tokens: int = 448, normalize: bool = False) -> str:
         """language: zh (Taiwanese Mandarin), nan (Taiwanese Hokkien -> Mandarin-character subtitles), auto, hak, en, ja.
-        en / ja / hak are experimental (see the model card).  Returns '（沒有語音）' when the recording holds no speech."""
+        en / ja / hak are experimental (see the model card).  Returns '（沒有語音）' when the recording holds no speech.
+        Recordings longer than 30 s are cut at pauses into windows of at most 25 s (split_at_pauses) and the texts are joined;
+        segments() returns them one by one with their times.  A draft cannot be split, so draft= needs a recording of at most 30 s.
+        hotwords: words that may occur.  They fix spelling, not hearing: the model also writes listed words that were not spoken.
+        Give a short list per window, keep numbers out, and compare with a run without hotwords (warnings are raised otherwise).
+        normalize: dynamic loudness normalization first (normalize_loudness; needs ffmpeg).  For quiet, far-field recordings."""
+        segs = self.segments(audio, sample_rate, language, hotwords, draft, punctuation, json_output, instruction, max_new_tokens, normalize)
+        texts = [x['text'] for x in segs if x['text'] != NO_SPEECH]
+        if not texts: return NO_SPEECH
+        return texts[0] if len(texts) == 1 else ('' if punctuation and language != 'en' else ' ').join(texts)
+
+    def segments(self, audio, sample_rate: int | None = None, language: str = 'zh', hotwords: Iterable[str] | None = None,
+                 draft: str | None = None, punctuation: bool = True, json_output: bool = False, instruction: str | None = None,
+                 max_new_tokens: int = 448, normalize: bool = False) -> list[dict]:
+        """Like transcribe(), one dict per window: {'start', 'end' (seconds), 'text'}.  A recording of at most 30 s is one window.
+        hotwords may also be a dict {window index: [words]}, so that every window gets the words of its own topic."""
         if language not in LANGUAGE_TASK: raise ValueError(f'language must be one of {sorted(LANGUAGE_TASK)}')
-        task = LANGUAGE_TASK[language]; wave = load_audio(audio, sample_rate)
-        if instruction is None:
-            if draft is not None:
-                task, instruction = 'correct', CORRECT.format(draft)
-            else:
-                instruction = TRANSCRIBE[task]
-                if not punctuation: instruction += NO_PUNCT
-                if json_output: instruction += JSON_OUT
-                words = [w.strip() for w in (hotwords or []) if w and w.strip()]
-                if words: instruction += HOTWORDS.format('、'.join(words))
-        return self._decode(self._audio_embeddings(wave, task), instruction, max_new_tokens)
+        wave = load_audio(audio, sample_rate)
+        if normalize: wave = normalize_loudness(wave)
+        spans = [(0, len(wave))] if len(wave) <= SINGLE_PASS_SECONDS * SAMPLE_RATE else split_at_pauses(wave)
+        if draft is not None and len(spans) > 1:
+            raise ValueError('draft= needs a recording of at most 30 s: cut it with split_at_pauses() and pass one draft per window')
+        per_window = isinstance(hotwords, dict)
+        if not per_window:
+            words = [w.strip() for w in (hotwords or []) if w and w.strip()]
+            if words and draft is None and instruction is None: _check_hotwords(words)
+        pad = int(WINDOW_PAD * SAMPLE_RATE); out = []
+        for i, (a, b) in enumerate(spans):
+            if per_window:
+                words = [w.strip() for w in (hotwords.get(i) or hotwords.get(str(i)) or []) if w and w.strip()]
+                if words and draft is None and instruction is None: _check_hotwords(words)
+            task, ins = self._instruction(language, words, draft, punctuation, json_output, instruction)
+            piece = wave[max(0, a - pad):min(len(wave), b + pad)] if len(spans) > 1 else wave
+            out.append({'start': round(a / SAMPLE_RATE, 2), 'end': round(b / SAMPLE_RATE, 2),
+                        'text': self._decode(self._audio_embeddings(piece, task), ins, max_new_tokens)})
+        return out
+
+    @staticmethod
+    def _instruction(language, words, draft, punctuation, json_output, instruction) -> tuple[str, str]:
+        """(encoder task, instruction text) exactly as before: the instruction texts the model was trained with"""
+        task = LANGUAGE_TASK[language]
+        if instruction is not None: return task, instruction
+        if draft is not None: return 'correct', CORRECT.format(draft)
+        instruction = TRANSCRIBE[task]
+        if not punctuation: instruction += NO_PUNCT
+        if json_output: instruction += JSON_OUT
+        if words: instruction += HOTWORDS.format('、'.join(words))
+        return task, instruction
 
     def ask(self, audio, question: str, sample_rate: int | None = None, max_new_tokens: int = 256) -> str:
         """A question about the recording, e.g. 這段音訊有沒有提到「老師」？ / 這段音訊是什麼語言？ / 說話者的音高大約多少？ /
