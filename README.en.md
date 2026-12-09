@@ -50,7 +50,7 @@ People in Taiwan often mix Mandarin, Taiwanese and English in one sentence. Mode
 | Hardware | NVIDIA GPU recommended; 8 GB of GPU memory is enough. Inference on one clip of up to 30 s peaks at about 5.4 GB (bf16, batch 1, measured). CPU works but is slower. Fine-tuning needs more; see the [fine-tuning tutorial](docs/tutorials/05-finetune.en.md) |
 | Disk | About 5.4 GB of weights |
 
-See the [installation tutorial](docs/tutorials/01-install.md) (in Traditional Chinese) for details.
+See the [installation tutorial](docs/tutorials/01-install.en.md) for details.
 
 ## Usage
 
@@ -91,7 +91,7 @@ for event in asr.stream("talk.wav"):
 asr.ask("class.wav", "這段音訊有沒有提到「老師」？")
 ```
 
-You can also ask for no punctuation (`punctuation=False`) or JSON (`json_output=True`). See the [instruction tutorial](docs/tutorials/03-instructions.md).
+You can also ask for no punctuation (`punctuation=False`) or JSON (`json_output=True`). See the [instruction tutorial](docs/tutorials/03-instructions.en.md).
 
 ## Results
 
@@ -113,12 +113,12 @@ All systems were scored on the same recordings with the same method. In-house te
 
 ## Documentation
 
-- [1. Installation](docs/tutorials/01-install.md)
-- [2. Transcribing Mandarin and Taiwanese](docs/tutorials/02-transcribe.md)
-- [3. Controlling output with instructions](docs/tutorials/03-instructions.md)
-- [4. Live captions and batch processing](docs/tutorials/04-streaming.md)
+- [1. Installation](docs/tutorials/01-install.en.md)
+- [2. Transcribing Mandarin and Taiwanese](docs/tutorials/02-transcribe.en.md)
+- [3. Controlling output with instructions](docs/tutorials/03-instructions.en.md)
+- [4. Live captions and batch processing](docs/tutorials/04-streaming.en.md)
 - [5. Fine-tuning on your own recordings](docs/tutorials/05-finetune.en.md)
-- [6. Faster inference on Apple Silicon Macs (MLX)](docs/tutorials/06-apple-silicon.md)
+- [6. Faster inference on Apple Silicon Macs (MLX)](docs/tutorials/06-apple-silicon.md) (Traditional Chinese only for now)
 - [Usage report for general readers](docs/USAGE_REPORT.md)
 
 The tutorials are in Traditional Chinese for now.

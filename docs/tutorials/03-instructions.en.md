@@ -95,4 +95,4 @@ Don't use this for distant classroom recordings. When asked how many speakers th
 
 You can pass any text to `instruction=`, but the model is reliable only on types of instructions it was trained on. The examples above are the most reliable ways to phrase the instructions. See the model card's supported instructions for the full list.
 
-Next: [Step 4: Live captions](04-streaming.md) (in Traditional Chinese)
+Next: [Step 4: Live captions](04-streaming.en.md) (in Traditional Chinese)
