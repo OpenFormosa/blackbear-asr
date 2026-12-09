@@ -25,14 +25,14 @@ We took 3,000 clips (about 2.5 hours) from the public Common Voice Taiwanese Man
 |---|---|
 | GPU | NVIDIA GPU. Acoustic part only: 16 GB or more (12 GB with `--max-batch-seconds 60`); language model too: 32 GB or more (measured table in section 4) |
 | Data | At least a few hundred clips, 1 hour or more, of recordings with correct transcripts; 1 to 30 s per clip |
-| Environment | Install as in [step 1](01-install.md), then `pip install -e ".[finetune,eval]"` |
+| Environment | Install as in [step 1](01-install.en.md), then `pip install -e ".[finetune,eval]"` |
 | Disk | About 5 GB for the output folder |
 
 Training on a Mac is not supported yet: the training code is only tested on NVIDIA GPUs. A fine-tuned model runs on a Mac (section 5).
 
 ## 0. Do you need fine-tuning?
 
-Try hotwords first ([step 3](03-instructions.md)). If only names and terms come out wrong, hotwords are usually enough.
+Try hotwords first ([step 3](03-instructions.en.md)). If only names and terms come out wrong, hotwords are usually enough.
 Fine-tune when:
 
 - the recording setting is unusual: telephone, two-way radio, a noisy factory;

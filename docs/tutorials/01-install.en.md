@@ -68,4 +68,4 @@ python -c "from blackbear_ice.api import BlackBearASR; BlackBearASR.from_pretrai
 - **CUDA out of memory:** Try a shorter recording (30 seconds or less). If you're still out of memory, switch to the CPU: `BlackBearASR.from_pretrained(..., device="cpu")`.
 - **Slow downloads:** You can set `HF_HUB_ENABLE_HF_TRANSFER=1` and install `hf_transfer`.
 
-Next: [Step 2: Transcribe your first recording](02-transcribe.md) (in Traditional Chinese)
+Next: [Step 2: Transcribe your first recording](02-transcribe.en.md) (in Traditional Chinese)

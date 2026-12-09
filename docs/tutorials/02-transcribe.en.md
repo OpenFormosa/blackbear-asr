@@ -87,4 +87,4 @@ Close-miked recordings don't need this step. The release evaluations didn't use 
 
 The biggest improvement comes from how you record: put your phone on the lectern or near the speaker, and ask people to come closer to the microphone when taking questions.
 
-Next: [Step 3: Control the output with instructions](03-instructions.md) (in Traditional Chinese)
+Next: [Step 3: Control the output with instructions](03-instructions.en.md) (in Traditional Chinese)
