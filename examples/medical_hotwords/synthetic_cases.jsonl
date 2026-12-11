@@ -1,0 +1,12 @@
+{"id": "med-001", "reference": "這次先安排胃鏡檢查，檢查前需要空腹。", "hotwords": ["胃鏡"], "distractor_hotwords": ["大腸鏡"]}
+{"id": "med-002", "reference": "血壓偏高，先減少鹽分攝取並定期追蹤。", "hotwords": ["血壓"], "distractor_hotwords": ["血糖"]}
+{"id": "med-003", "reference": "傷口保持乾燥，如果紅腫擴大請回診。", "hotwords": ["紅腫"], "distractor_hotwords": ["發燒"]}
+{"id": "med-004", "reference": "這顆藥一天吃兩次，飯後服用。", "hotwords": [], "distractor_hotwords": ["抗生素"]}
+{"id": "med-005", "reference": "檢查顯示甲狀腺功能正常。", "hotwords": ["甲狀腺"], "distractor_hotwords": ["副甲狀腺"]}
+{"id": "med-006", "reference": "膝蓋疼痛時先冰敷，不要勉強運動。", "hotwords": ["冰敷"], "distractor_hotwords": ["熱敷"]}
+{"id": "med-007", "reference": "報告提到輕微貧血，建議補充鐵質。", "hotwords": ["貧血", "鐵質"], "distractor_hotwords": ["維生素"]}
+{"id": "med-008", "reference": "咳嗽超過兩週，建議安排胸部檢查。", "hotwords": ["咳嗽"], "distractor_hotwords": ["氣喘"]}
+{"id": "med-009", "reference": "皮膚出現濕疹，避免使用刺激性清潔用品。", "hotwords": ["濕疹"], "distractor_hotwords": ["蕁麻疹"]}
+{"id": "med-010", "reference": "這次的處方只有外用藥膏。", "hotwords": [], "distractor_hotwords": ["止痛藥"]}
+{"id": "med-011", "reference": "血糖紀錄請每天早餐前量一次。", "hotwords": ["血糖"], "distractor_hotwords": ["血壓"]}
+{"id": "med-012", "reference": "復健時注意姿勢，肩膀不要聳起。", "hotwords": ["復健"], "distractor_hotwords": ["針灸"]}
