@@ -1,0 +1,3 @@
+{"id": "s01", "hypothesis": "今天介紹太魯閣的步道。", "comparisons": {"no_hotwords": "今天介紹太魯閣的步道。", "other_asr": "今天介紹太魯格的步道。"}}
+{"id": "s02", "hypothesis": "步道入口在花蓮。", "comparisons": {"no_hotwords": "步道入口在華蓮。", "other_asr": "步道入口在花連。"}}
+{"id": "s03", "hypothesis": "有問題的話等一下 QA 一起回答。", "comparisons": {"no_hotwords": "有問題的話等一下一起回答。", "other_asr": "有問題的話等一下一起回答。"}}
