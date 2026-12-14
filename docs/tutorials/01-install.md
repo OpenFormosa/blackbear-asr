@@ -68,5 +68,7 @@ python -c "from blackbear_ice.api import BlackBearASR; BlackBearASR.from_pretrai
 - **`mamba_ssm selective-scan kernel is unavailable`**：GPU 上需要 Triton 核心。請確認是在 Linux＋NVIDIA GPU 上執行，並且 `third_party/mamba_ssm_triton` 有被安裝（`pip install -e .` 會處理）。
 - **記憶體不足（CUDA out of memory）**：先試較短的錄音（30 秒以內）。仍不足時改用 CPU：`BlackBearASR.from_pretrained(..., device="cpu")`。
 - **下載很慢**：可以設定 `HF_HUB_ENABLE_HF_TRANSFER=1` 並安裝 `hf_transfer`。
+- **下載時出現 Xet 雜湊解析錯誤**：新版 `huggingface_hub` 預設用 Xet 傳輸。遇到雜湊或解析錯誤時，設定 `HF_HUB_DISABLE_XET=1` 改用一般下載，例如 `HF_HUB_DISABLE_XET=1 hf download OpenFormosa/blackbear-asr --local-dir models/blackbear-asr`。
+- **`401` 或 `403`**：模型需要先在[模型頁](https://huggingface.co/OpenFormosa/blackbear-asr)申請存取（自動核准），再用 `hf auth login` 登入。
 
 下一步：[第 2 步：轉寫第一段錄音](02-transcribe.md)

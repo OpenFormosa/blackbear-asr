@@ -67,5 +67,7 @@ python -c "from blackbear_ice.api import BlackBearASR; BlackBearASR.from_pretrai
 - **`mamba_ssm selective-scan kernel is unavailable`:** GPU inference requires the Triton kernel. Make sure you're on Linux with an NVIDIA GPU and that `third_party/mamba_ssm_triton` is installed (`pip install -e .` handles this).
 - **CUDA out of memory:** Try a shorter recording (30 seconds or less). If you're still out of memory, switch to the CPU: `BlackBearASR.from_pretrained(..., device="cpu")`.
 - **Slow downloads:** You can set `HF_HUB_ENABLE_HF_TRANSFER=1` and install `hf_transfer`.
+- **Xet hash or parsing error while downloading:** Recent `huggingface_hub` versions download through Xet by default. If you see a hash or parsing error, set `HF_HUB_DISABLE_XET=1` to use a plain download, for example `HF_HUB_DISABLE_XET=1 hf download OpenFormosa/blackbear-asr --local-dir models/blackbear-asr`.
+- **`401` or `403`:** Request access on the [model page](https://huggingface.co/OpenFormosa/blackbear-asr) first (approved automatically), then log in with `hf auth login`.
 
-Next: [Step 2: Transcribe your first recording](02-transcribe.en.md) (in Traditional Chinese)
+Next: [Step 2: Transcribe your first recording](02-transcribe.en.md)
