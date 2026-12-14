@@ -1,5 +1,11 @@
 """MLX encoder against the PyTorch encoder, on a small randomly initialised model (no weights to download; needs mlx, i.e. Apple Silicon)."""
 import importlib.util
+import os
+
+# Newer Apple GPUs run MLX float32 matmuls in TF32 by default, which differs from PyTorch float32 by ~1e-3 (relative) and
+# fails the 1e-4 tolerance below.  This test checks the MLX port, not TF32 rounding, so compare in full float32.
+# Set MLX_ENABLE_TF32=1 to run it with TF32 anyway.  Must be set before mlx is imported.
+os.environ.setdefault('MLX_ENABLE_TF32', '0')
 import numpy as np
 import pytest
 import torch

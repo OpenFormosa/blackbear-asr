@@ -121,7 +121,7 @@ All systems were scored on the same recordings with the same method. In-house te
 - [6. Faster inference on Apple Silicon Macs (MLX)](docs/tutorials/06-apple-silicon.md) (Traditional Chinese only for now)
 - [Usage report for general readers](docs/USAGE_REPORT.md)
 
-The tutorials are in Traditional Chinese for now.
+Steps 1 to 5 are in English; step 6 is in Traditional Chinese for now.
 
 ## Limitations
 
