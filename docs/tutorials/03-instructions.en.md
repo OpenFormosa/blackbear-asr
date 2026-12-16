@@ -72,7 +72,7 @@ asr.ask("a.wav", "這段音訊有幾位說話者？有沒有人同時說話？")
 
 These examples ask whether the audio mentions “teacher”, what language is spoken, the speaker's approximate pitch, and how many speakers there are and whether their speech overlaps.
 
-Keyword questions reached 99.2% accuracy on the in-house Mandarin test set. The correlation between the model's pitch estimates and the measured fundamental frequency was 0.971.
+Keyword questions reached 99.2% accuracy on the in-house Mandarin test set, but most of its "no" questions used words far from the topic. Retested on Common Voice: when the word was spoken, the answer was right 99.6% of the time; when it was not, words far from the topic (such as 颱風 or 便當) were almost always answered correctly, but common two-character words from similar sentences only about 44% of the time, and similar-sounding words about 41%. **A "yes" does not mean the word is in the recording**; a "no" is more reliable. The correlation between the model's pitch estimates and the measured fundamental frequency was 0.971.
 
 On the classroom recording made from a distance, the model answered only 28 of 32 questions correctly. A “no” to a question about a Chinese term can be useful, but **it answered “yes” to every question about a number**, including the mutually contradictory values of 25, 20, and 15 degrees. It also often missed English proper names.
 
