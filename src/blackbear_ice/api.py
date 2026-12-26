@@ -8,6 +8,8 @@
     asr.transcribe("audio.wav", draft="另一個辨識器的輸出")                # correct a draft against the audio
     asr.transcribe("lecture.wav")                                        # longer than 30 s: cut at pauses into <= 25 s windows
     asr.segments("lecture.wav")                                          # the same, with the time of every window
+    asr.transcribe("audio.wav", joint=True)                              # slower and more accurate: Barbet and the CTC head decide together
+    asr.transcribe("audio.wav", helper=Qwen3ASRHelper.from_pretrained())  # and a second recognizer where Barbet is unsure (joint.py)
     asr.ask("audio.wav", "這段音訊有沒有提到「老師」？")                    # free question about the recording
     for event in asr.stream("audio.wav"): print(event)                   # live captions, one event per 640 ms chunk
 
@@ -18,7 +20,7 @@ The release folder holds:
     encoder_config.yaml         acoustic encoder (ICEConfig)
     acoustic.safetensors        encoder, conditioner, bridge and CTC heads
     aux.safetensors             auxiliary heads (prosody / speaker); not needed for text output, kept so that fine-tuning can resume them
-    acoustic_tokenizer.json     CTC vocabulary of the acoustic heads (fine-tuning and diagnostics only)
+    acoustic_tokenizer.json     CTC vocabulary of the acoustic heads (joint decoding, fine-tuning and diagnostics)
     barbet/                     the fine-tuned Barbet language model: code, config, tokenizer, model.safetensors
 """
 from __future__ import annotations
@@ -28,7 +30,7 @@ import subprocess
 import unicodedata
 import warnings
 from pathlib import Path
-from typing import Iterable, Iterator
+from typing import Callable, Iterable, Iterator
 
 import numpy as np
 import torch
@@ -190,10 +192,11 @@ class _IncrementalEncoder:
 class BlackBearASR:
     """Greedy decoding through the fine-tuned Barbet, with the repetition guard used for every reported number."""
 
-    def __init__(self, core, device, mlx_lm=None, mlx_encoder=None):
+    def __init__(self, core, device, mlx_lm=None, mlx_encoder=None, ctc_tokenizer=None):
         self.core = core; self.device = torch.device(device)
         self.mlx_lm = mlx_lm      # BarbetMLX when decoding on Apple Silicon (decoder='mlx'), else None
         self.mlx_encoder = mlx_encoder      # MLXEncoder when encoding on Apple Silicon (encoder='mlx'), else None
+        self.ctc_tokenizer = ctc_tokenizer      # vocabulary of the CTC head, for joint=True; None when the folder has no acoustic_tokenizer.json
 
     # ------------------------------------------------------------------ loading
     @classmethod
@@ -244,7 +247,11 @@ class BlackBearASR:
         if encoder == 'mlx':
             from .mlx_encoder import MLXEncoder, release_torch
             mlx_encoder = MLXEncoder.from_core(core); release_torch(core)      # the PyTorch encoder, bridge and embeddings are not needed any more
-        return cls(core, device, mlx_lm, mlx_encoder)
+        ctc_tokenizer = None
+        if (path / 'acoustic_tokenizer.json').exists():
+            from .data.tokenizer import AcousticTokenizer
+            ctc_tokenizer = AcousticTokenizer.load(path / 'acoustic_tokenizer.json')
+        return cls(core, device, mlx_lm, mlx_encoder, ctc_tokenizer)
 
     # ------------------------------------------------------------------ building blocks
     @torch.no_grad()
@@ -295,28 +302,53 @@ class BlackBearASR:
             hidden = m(m.embed_tokens(mx.array([[t]])), cache)[:, -1]
         return _join_answer(answer, tok.decode(ids, skip_special_tokens=True))
 
+    def _decode_joint(self, wave: np.ndarray, helper, punctuation: bool, max_new_tokens: int) -> dict:
+        """One window with joint decoding -> {'text', 'doubt' (nats per token), 'helped' (the text is the helper's)}"""
+        from .joint import choose, readings
+        from .training.text import ctc_text
+        plain = TRANSCRIBE['asr_zh'] + NO_PUNCT
+        with torch.autocast(device_type=self.device.type, dtype=torch.bfloat16, enabled=self.device.type == 'cuda'):
+            best, doubt, unsure = choose(readings(self.core, self.ctc_tokenizer, wave, 'asr_zh', TRANSCRIBE['asr_zh'], plain, max_new_tokens=max_new_tokens))
+        out = {'text': best.text, 'doubt': round(doubt, 3), 'helped': False}
+        if helper is not None and unsure:
+            text = helper(wave).strip()
+            if text: out.update(text=text, helped=True)
+        if not punctuation and out['text'] != NO_SPEECH: out['text'] = ctc_text(out['text'])
+        return out
+
     # ------------------------------------------------------------------ public API
     def transcribe(self, audio, sample_rate: int | None = None, language: str = 'zh', hotwords: Iterable[str] | None = None,
                    draft: str | None = None, punctuation: bool = True, json_output: bool = False, instruction: str | None = None,
-                   max_new_tokens: int = 448, normalize: bool = False) -> str:
+                   max_new_tokens: int = 448, normalize: bool = False, joint: bool = False, helper: Callable[[np.ndarray], str] | None = None) -> str:
         """language: zh (Taiwanese Mandarin), nan (Taiwanese Hokkien -> Mandarin-character subtitles), auto, hak, en, ja.
         en / ja / hak are experimental (see the model card).  Returns '（沒有語音）' when the recording holds no speech.
         Recordings longer than 30 s are cut at pauses into windows of at most 25 s (split_at_pauses) and the texts are joined;
         segments() returns them one by one with their times.  A draft cannot be split, so draft= needs a recording of at most 30 s.
         hotwords: words that may occur.  They fix spelling, not hearing: the model also writes listed words that were not spoken.
         Give a short list per window, keep numbers out, and compare with a run without hotwords (warnings are raised otherwise).
-        normalize: dynamic loudness normalization first (normalize_loudness; needs ffmpeg).  For quiet, far-field recordings."""
-        segs = self.segments(audio, sample_rate, language, hotwords, draft, punctuation, json_output, instruction, max_new_tokens, normalize)
+        normalize: dynamic loudness normalization first (normalize_loudness; needs ffmpeg).  For quiet, far-field recordings.
+        joint: beam search whose readings are re-ranked with the CTC head: fewer errors, several times slower.  Taiwanese Mandarin only,
+        without hotwords, draft, json_output or instruction, and not with the MLX decoder.
+        helper: a second recognizer, a function from an int16 16 kHz waveform to text such as joint.Qwen3ASRHelper.  It is asked only about
+        the windows Barbet is unsure about; turns joint on."""
+        segs = self.segments(audio, sample_rate, language, hotwords, draft, punctuation, json_output, instruction, max_new_tokens, normalize, joint, helper)
         texts = [x['text'] for x in segs if x['text'] != NO_SPEECH]
         if not texts: return NO_SPEECH
         return texts[0] if len(texts) == 1 else ('' if punctuation and language != 'en' else ' ').join(texts)
 
     def segments(self, audio, sample_rate: int | None = None, language: str = 'zh', hotwords: Iterable[str] | None = None,
                  draft: str | None = None, punctuation: bool = True, json_output: bool = False, instruction: str | None = None,
-                 max_new_tokens: int = 448, normalize: bool = False) -> list[dict]:
+                 max_new_tokens: int = 448, normalize: bool = False, joint: bool = False, helper: Callable[[np.ndarray], str] | None = None) -> list[dict]:
         """Like transcribe(), one dict per window: {'start', 'end' (seconds), 'text'}.  A recording of at most 30 s is one window.
-        hotwords may also be a dict {window index: [words]}, so that every window gets the words of its own topic."""
+        hotwords may also be a dict {window index: [words]}, so that every window gets the words of its own topic.
+        With joint or helper every dict also has 'doubt' (nats per token; above 0.2 Barbet is unsure) and 'helped' (the text is the helper's)."""
         if language not in LANGUAGE_TASK: raise ValueError(f'language must be one of {sorted(LANGUAGE_TASK)}')
+        joint = joint or helper is not None
+        if joint:
+            if language != 'zh' or hotwords or draft is not None or json_output or instruction is not None:
+                raise ValueError("joint= and helper= work with language='zh' only, without hotwords, draft, json_output or instruction")
+            if self.mlx_lm is not None: raise ValueError("joint= and helper= need decoder='torch'")
+            if self.ctc_tokenizer is None: raise ValueError('joint= and helper= need acoustic_tokenizer.json in the model folder')
         wave = load_audio(audio, sample_rate)
         if normalize: wave = normalize_loudness(wave)
         spans = [(0, len(wave))] if len(wave) <= SINGLE_PASS_SECONDS * SAMPLE_RATE else split_at_pauses(wave)
@@ -333,8 +365,9 @@ class BlackBearASR:
                 if words and draft is None and instruction is None: _check_hotwords(words)
             task, ins = self._instruction(language, words, draft, punctuation, json_output, instruction)
             piece = wave[max(0, a - pad):min(len(wave), b + pad)] if len(spans) > 1 else wave
-            out.append({'start': round(a / SAMPLE_RATE, 2), 'end': round(b / SAMPLE_RATE, 2),
-                        'text': self._decode(self._audio_embeddings(piece, task), ins, max_new_tokens)})
+            seg = {'start': round(a / SAMPLE_RATE, 2), 'end': round(b / SAMPLE_RATE, 2)}
+            out.append(seg | (self._decode_joint(piece, helper, punctuation, max_new_tokens) if joint
+                              else {'text': self._decode(self._audio_embeddings(piece, task), ins, max_new_tokens)}))
         return out
 
     @staticmethod

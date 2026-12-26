@@ -85,6 +85,14 @@ for event in asr.stream("talk.wav"):
     print(event["committed"], "|", event["partial"])
 ```
 
+### Fewer errors, more time
+
+With `joint=True`, the language model and the CTC head choose the sentence together. With `helper`, the model also asks another open recognizer, Qwen3-ASR, when it is unsure. Both are off by default; see the [joint decoding tutorial](docs/tutorials/08-joint-decoding.en.md) for how it works, numbers and limits.
+
+```python
+asr.transcribe("a.wav", joint=True)
+```
+
 ### Ask about a recording
 
 ```python
@@ -119,6 +127,7 @@ All systems were scored on the same recordings with the same method. In-house te
 - [4. Live captions and batch processing](docs/tutorials/04-streaming.en.md)
 - [5. Fine-tuning on your own recordings](docs/tutorials/05-finetune.en.md)
 - [6. Faster inference on Apple Silicon Macs (MLX)](docs/tutorials/06-apple-silicon.md) (Traditional Chinese only for now)
+- [8. Joint decoding, and a second recognizer when unsure](docs/tutorials/08-joint-decoding.en.md)
 - [Usage report for general readers](docs/USAGE_REPORT.md)
 
 Steps 1 to 5 are in English; step 6 is in Traditional Chinese for now.
