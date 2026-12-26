@@ -87,6 +87,14 @@ for event in asr.stream("talk.wav"):
     print(event["committed"], "|", event["partial"])
 ```
 
+### 多花一點時間，換更少的錯字
+
+`joint=True` 讓語言模型和 CTC 頭一起選句子。`helper` 會在模型沒把握時，再問另一個開源辨識器 Qwen3-ASR。兩個都預設關閉，做法、數字和限制見[聯合解碼教學](docs/tutorials/08-joint-decoding.md)。
+
+```python
+asr.transcribe("a.wav", joint=True)
+```
+
 ### 問錄音一個問題
 
 ```python
@@ -121,6 +129,7 @@ asr.ask("class.wav", "這段音訊有沒有提到「老師」？")
 - [4. 即時字幕與批次處理](docs/tutorials/04-streaming.md)
 - [5. 用自己的錄音微調（準備資料、訓練、評測，附實測）](docs/tutorials/05-finetune.md)
 - [6. 在 Apple Silicon Mac 上加速（MLX）](docs/tutorials/06-apple-silicon.md)
+- [8. 聯合解碼：沒把握時再問另一個辨識器](docs/tutorials/08-joint-decoding.md)
 - [使用報告：給一般讀者的說明](docs/USAGE_REPORT.md)
 
 ## 限制
