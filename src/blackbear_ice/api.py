@@ -22,6 +22,8 @@ The release folder holds:
     aux.safetensors             auxiliary heads (prosody / speaker); not needed for text output, kept so that fine-tuning can resume them
     acoustic_tokenizer.json     CTC vocabulary of the acoustic heads (joint decoding, fine-tuning and diagnostics)
     barbet/                     the fine-tuned Barbet language model: code, config, tokenizer, model.safetensors
+A LoRA adapter folder (scripts/finetune.py --train-part lora) holds only lora.safetensors and lora_config.json; from_pretrained loads the
+base model named in lora_config.json and adds the adapter to its weights.
 """
 from __future__ import annotations
 
@@ -222,6 +224,15 @@ class BlackBearASR:
         if not path.exists():
             from huggingface_hub import snapshot_download
             path = Path(snapshot_download(str(path_or_repo), revision=revision, token=token))
+        from .training.lora import merge_lora, read_config
+        adapter = None; lora = read_config(path)
+        if lora is not None:
+            if decoder == 'mlx': raise ValueError("decoder='mlx' reads the Barbet weights from the folder: merge the LoRA adapter first (scripts/merge_lora.py)")
+            adapter, path = path, Path(lora['base_model'])
+            if not path.exists():
+                if not lora.get('base_revision'): raise FileNotFoundError(f"base model {path} of the LoRA adapter not found: set base_model in {adapter / 'lora_config.json'}")
+                from huggingface_hub import snapshot_download
+                path = Path(snapshot_download(lora['base_model'], revision=lora['base_revision'], token=token))
         meta_file = path / 'config.json' if (path / 'config.json').exists() else path / 'blackbear_asr.json'
         meta = json.loads(meta_file.read_text(encoding='utf-8'))
         if device is None:
@@ -236,6 +247,7 @@ class BlackBearASR:
         if aux.exists(): core.aux.load_state_dict(load_file(str(aux)))
         lm.lm_head.weight = lm.model.embed_tokens.weight          # tied output head (stored once)
         core.requires_grad_(False); lm.requires_grad_(False)
+        if adapter is not None: merge_lora(core, adapter)
         mlx_lm = None
         if decoder == 'mlx':
             from .mlx_barbet import BarbetMLX

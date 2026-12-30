@@ -14,6 +14,9 @@ What is trained (--train-part):
     all      encoder, bridge, heads and every Barbet weight (as in the release training; 27.6 GB peak on short clips)
     acoustic encoder, bridge and heads only; Barbet frozen (14.8 GB peak, 11.0 GB with --max-batch-seconds 60; best for a new
              accent / microphone / noise)
+    lora     every weight frozen; small LoRA adapters on the linear layers of --lora-targets are trained instead.  The output folder
+             then holds only the adapter (lora.safetensors, lora_config.json); from_pretrained(out) loads the base model and adds it.
+             scripts/merge_lora.py turns it into a full release folder
 Prepare the manifests with scripts/prepare_manifest.py and compare before / after with scripts/evaluate.py (docs/tutorials/05-finetune.md).
 The development set is scored before training and every --eval-every steps; the output folder is written only when the score improves.
 The output folder has the release layout, so BlackBearASR.from_pretrained(out) loads it.
@@ -33,6 +36,7 @@ import torch
 
 ROOT = Path(__file__).resolve().parent.parent; sys.path.insert(0, str(ROOT / 'src'))
 from blackbear_ice.api import BlackBearASR, LANGUAGE_TASK, TRANSCRIBE, load_audio   # noqa: E402
+from blackbear_ice.training.lora import CONFIG, TARGETS, add_lora, load_lora_weights, read_config, save_lora   # noqa: E402
 
 
 def read_manifest(path):
@@ -128,7 +132,10 @@ def check_pairs(asr, rows, waves, n, seed):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--model', required=True, help='release folder or Hugging Face repo id'); ap.add_argument('--train', required=True); ap.add_argument('--dev')
-    ap.add_argument('--out', required=True); ap.add_argument('--train-part', choices=['all', 'acoustic'], default='acoustic')
+    ap.add_argument('--out', required=True); ap.add_argument('--train-part', choices=['all', 'acoustic', 'lora'], default='acoustic')
+    ap.add_argument('--lora-rank', type=int, default=16, help='--train-part lora: size of the adapters'); ap.add_argument('--lora-alpha', type=float, default=32, help='the update is scaled by alpha / rank')
+    ap.add_argument('--lora-dropout', type=float, default=0.05); ap.add_argument('--lr-lora', type=float, default=1e-4)
+    ap.add_argument('--lora-targets', default=','.join(TARGETS), help='comma separated parts that get adapters (default: %(default)s)')
     ap.add_argument('--epochs', type=float, default=3); ap.add_argument('--max-batch-seconds', type=float, default=120)
     ap.add_argument('--lr-encoder', type=float, default=1.5e-5); ap.add_argument('--lr-new', type=float, default=5e-5); ap.add_argument('--lr-lm', type=float, default=2.5e-6)
     ap.add_argument('--seed', type=int, default=0); ap.add_argument('--eval-every', type=int, default=200)
@@ -140,21 +147,27 @@ def main():
     ap.add_argument('--save-every', type=int, default=0, help='keep the latest state in OUT/last every N steps (0: off)')
     ap.add_argument('--resume', action='store_true', help='continue from OUT/last (written by --save-every)')
     ap.add_argument('--max-skip-rate', type=float, default=0.05, help='stop when a larger share of the last 500 batches was skipped')
-    a = ap.parse_args()
+    a = ap.parse_args(); lora = a.train_part == 'lora'; targets = [t.strip() for t in a.lora_targets.split(',') if t.strip()]
+    if lora and (not targets or set(targets) - set(TARGETS)): ap.error(f'--lora-targets must be chosen from {",".join(TARGETS)}')
+    if lora and a.lora_rank < 1: ap.error('--lora-rank must be at least 1')
     from blackbear_ice.data.tokenizer import AcousticTokenizer
     from blackbear_ice.training.text import ctc_text
     from blackbear_ice.training.twtrain import lr_at
 
     out = Path(a.out); last = out / 'last'; state = {}
+    if (out / ('acoustic.safetensors' if lora else CONFIG)).exists():      # from_pretrained(out) could not tell which one is meant
+        raise SystemExit(f'{out} already holds {"a full model" if lora else "a LoRA adapter"}: choose another --out')
     if a.resume:
         if not (last / 'step.json').exists(): raise SystemExit(f'--resume: {last / "step.json"} not found (written by --save-every)')
+        if (read_config(last) is not None) != lora: raise SystemExit(f'--resume: {last} was written with another --train-part')
         state = json.loads((last / 'step.json').read_text()); print(f'resume from {last} at step {state["step"]}', flush=True)
     torch.manual_seed(a.seed); rng = random.Random(a.seed + state.get('step', 0))
-    asr = BlackBearASR.from_pretrained(str(last) if state else a.model); core = asr.core; lm = core.ice.barbet; dev = asr.device
+    asr = BlackBearASR.from_pretrained(str(last) if state and not lora else a.model); core = asr.core; lm = core.ice.barbet; dev = asr.device
     src = Path(a.model) if Path(a.model).exists() else None
     if src is None:
         from huggingface_hub import snapshot_download
         src = Path(snapshot_download(a.model, allow_patterns=['*.json', '*.yaml', '*.py', '*.txt', '*.model', 'LICENSE*', 'NOTICE*', 'README.md']))
+    if read_config(src) is not None: raise SystemExit(f'{a.model} is a LoRA adapter: merge it first with scripts/merge_lora.py')
     actok = AcousticTokenizer.load(src / 'acoustic_tokenizer.json')
 
     rows = read_manifest(a.train); waves = read_waves([r['audio'] for r in rows], a.workers, a.wave_cache); ids = [actok.encode(ctc_text(r['text'])) for r in rows]
@@ -163,15 +176,26 @@ def main():
     dev_rows = read_manifest(a.dev)[:a.max_dev] if a.dev else []
     if a.check_pairs and not state: check_pairs(asr, rows, waves, a.check_pairs, a.seed)
 
-    # parameter groups as in training: acoustic encoder, new modules (bridge / heads / aux), Barbet
-    core.requires_grad_(True); lm.requires_grad_(a.train_part == 'all')
+    # parameter groups as in training: acoustic encoder, new modules (bridge / heads / aux), Barbet; or the LoRA adapters alone
+    if lora:
+        adapters = add_lora(core, targets, a.lora_rank, a.lora_alpha, a.lora_dropout)
+        config = dict(base_model=str(src.resolve()) if Path(a.model).exists() else a.model, base_revision=None if Path(a.model).exists() else src.name,
+                      targets=targets, rank=a.lora_rank, alpha=a.lora_alpha, dropout=a.lora_dropout)
+        if state:
+            old = read_config(last)
+            if any(old[k] != config[k] for k in ('base_model', 'base_revision', 'targets', 'rank', 'alpha')): raise SystemExit(f'--resume: {last} was trained with other LoRA options or another base model: {old}')
+            load_lora_weights(adapters, last)
+    else: core.requires_grad_(True); lm.requires_grad_(a.train_part == 'all')
+    def keep_model(folder):
+        if lora: save_lora(adapters, folder, **config)
+        else: save(core, lm, src, folder, a.train_part)
     lm.gradient_checkpointing_enable({'use_reentrant': False})   # Barbet layers are recomputed in the backward pass (gradients reach the encoder through it)
-    groups = {'encoder': [], 'new': [], 'lm': []}
+    groups = {'lora': []} if lora else {'encoder': [], 'new': [], 'lm': []}
     for n, p in core.named_parameters():
         if not p.requires_grad: continue
-        groups['lm' if n.startswith('barbet.') else 'encoder' if n.startswith('encoder.') else 'new'].append(p)
+        groups['lora' if lora else 'lm' if n.startswith('barbet.') else 'encoder' if n.startswith('encoder.') else 'new'].append(p)
     if a.train_part == 'all' and not groups['lm']: groups['lm'] = [p for p in lm.parameters() if p.requires_grad]
-    lrs = {'encoder': a.lr_encoder, 'new': a.lr_new, 'lm': a.lr_lm}
+    lrs = {'encoder': a.lr_encoder, 'new': a.lr_new, 'lm': a.lr_lm, 'lora': a.lr_lora}
     opt = torch.optim.AdamW([dict(params=v, lr=lrs[k], name=k) for k, v in groups.items() if v], betas=(0.9, 0.98), weight_decay=0.01)
     print({k: sum(p.numel() for p in v) for k, v in groups.items()}, 'trainable parameters')
 
@@ -203,14 +227,14 @@ def main():
             if dev_rows and (step % a.eval_every == 0 or step == total):
                 score = dev_error(asr, dev_rows); print(f'step {step}: dev error rate {100 * score:.2f}% ({len(dev_rows)} clips)', flush=True)
                 if score < best:
-                    best = score; save(core, lm, src, out, a.train_part); print(f'  best so far, saved to {out}', flush=True)
+                    best = score; keep_model(out); print(f'  best so far, saved to {out}', flush=True)
                     (out / 'dev.json').write_text(json.dumps(dict(step=step, error_rate=score, before=before)))
                 core.train(); lm.train()
             if a.save_every and step % a.save_every == 0 and step < total:
-                save(core, lm, src, last, a.train_part); (last / 'step.json').write_text(json.dumps(dict(step=step, best=best, before=before)))
+                keep_model(last); (last / 'step.json').write_text(json.dumps(dict(step=step, best=best, before=before)))
                 print(f'  latest state saved to {last}', flush=True)
 
-    if not dev_rows: save(core, lm, src, out, a.train_part)
+    if not dev_rows: keep_model(out)
     if n_skip or n_split: print(f'skipped {n_skip} batches; split {n_split} batches to fit in memory')
     if torch.cuda.is_available(): print(f'peak GPU memory {torch.cuda.max_memory_allocated() / 2**30:.1f} GB')
     print(f'done: {step} steps in {time.time() - t0:.0f}s' + (f'; best dev error rate {100 * best:.2f}% (before fine-tuning {100 * before:.2f}%), model in {out}' if dev_rows else f'; model in {out}'))
