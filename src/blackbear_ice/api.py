@@ -417,8 +417,8 @@ class BlackBearASR:
         Yields {'committed', 'partial', 'final'}; 'final' is set only on the last event.
         Cost (#22): each 640 ms of audio is encoded once (the encoder is chunk-causal and keeps its state), and each partial starts from
         the committed text up to its last punctuation mark, so only the rest is generated.
-        Barbet also keeps its state over the audio it has read (#35), so a step reads only the new audio; what still grows is the committed
-        text, read again after the audio at every step.  decoder_cache=False reads all audio again at every step (the behaviour before
+        Barbet also keeps its state over the audio it has read (#35), so a step reads only the new audio; what still grows is mainly the
+        committed text, read again after the audio at every step.  decoder_cache=False reads all audio again at every step (the behaviour before
         #35); decoder='mlx' always works that way.
         incremental=False re-encodes all audio so far at every step and rewrites the whole partial (the behaviour before #22);
         encoder='mlx' always works that way."""

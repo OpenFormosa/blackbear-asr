@@ -33,13 +33,15 @@ class BarbetCacheAdapter:
                 grown[:,:,:used].copy_(tensors[i]); backing[i]=grown; tensors[i]=grown[:,:,:used]
     @staticmethod
     def branch(cache):
-        """A throwaway continuation that copies no tensor, so its cost does not depend on the length (clone() copies everything).
-        Convolution and SSM states are replaced, never written in place, by each forward pass.  The attention buffers are shared:
-        the branch writes only behind the positions of `cache`, and `cache` overwrites them when it advances.  So use one branch
-        at a time, and drop it before `cache` advances."""
+        """A throwaway continuation whose cost does not depend on the length (clone() also copies the attention buffers).
+        Convolution and SSM states have a fixed size and are copied.  The attention buffers are shared: the branch writes only behind
+        the positions of `cache`, and `cache` overwrites them when it advances.  So use one branch at a time, and drop it before
+        `cache` advances."""
         result=copy.copy(cache)
         for name,value in vars(cache).items():
-            if isinstance(value,list): setattr(result,name,list(value))
+            if isinstance(value,list):
+                fixed=name in ('conv_cache','ssm_cache')
+                setattr(result,name,[v.clone() if fixed and v is not None else v for v in value])
         return result
     @staticmethod
     def reorder(cache,indices):
