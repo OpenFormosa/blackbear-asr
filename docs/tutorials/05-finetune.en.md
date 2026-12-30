@@ -1,7 +1,7 @@
 # Step 5: Fine-tune on your own recordings
 
 Goal: adapt the model to your domain (an accent, a microphone, a set of terms) with your own recordings and transcripts.
-The whole workflow is three commands: **prepare the data → train → evaluate**. Every command below was run in the test that follows.
+The whole workflow is three commands: **prepare the data → train → evaluate**. Every command below was run in the test that follows, except those in the LoRA section.
 
 > 中文版：[05-finetune.md](05-finetune.md)
 
@@ -183,8 +183,9 @@ python scripts/evaluate.py --model runs/my-lora --manifest data/dev.jsonl
 | `--lr-lora` | 1e-4 | a common starting value, not tuned on this model yet |
 
 - The Mamba layers of the language model and the CTC heads get no LoRA.
-- GPU memory and error rates have not been measured yet. LoRA saves gradients and optimizer state; the activations of long clips and large batches take as much memory as before.
+- The commands in this section were not part of the GPU test on this page. So far they were only checked on a CPU with the released weights (one training step, save, load, transcribe, evaluate); merging was only run on a tiny test model. GPU memory and error rates have not been measured yet. LoRA saves gradients and optimizer state; the activations of long clips and large batches take as much memory as before.
 - When the base model is a local folder, `lora_config.json` stores its absolute path. Edit `base_model` before you move the base model or share the LoRA folder.
+- Load only LoRA folders you trust: `lora_config.json` decides which base model is loaded, and code in the base model folder is executed.
 
 Merge when you need a full model folder (no separate base model, `--decoder mlx` on a Mac, or further fine-tuning from this version):
 
