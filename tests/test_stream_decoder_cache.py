@@ -148,7 +148,7 @@ def test_branch_shares_the_buffers_and_reserve_keeps_the_content():
     buffer = cache._key_cache_storage[0]; assert buffer.shape[2] == 256
     BarbetCacheAdapter.reserve(cache, 100); assert cache._key_cache_storage[0] is buffer      # large enough already
     branch = BarbetCacheAdapter.branch(cache)
-    asr.core.ice.barbet.model(inputs_embeds=torch.randn(1, 100, DIM).double(), past_key_values=branch)
     branch.conv_cache[0].fill_(9.); branch.ssm_cache[0].fill_(9.)      # a kernel may write these in place
+    asr.core.ice.barbet.model(inputs_embeds=torch.randn(1, 100, DIM).double(), past_key_values=branch)
     assert branch.seen_tokens == 163 and cache.seen_tokens == 63 and branch._key_cache_storage[0] is buffer
     assert same(state(cache), before)
