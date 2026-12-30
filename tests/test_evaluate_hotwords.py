@@ -51,7 +51,7 @@ def test_missing_prediction_is_an_error():
         ("MRI", "安排ＭＲＩ檢查", True),  # full-width
         ("MRI", "安排 mri 檢查", True),  # case
         ("臺大醫院", "轉診到台大醫院", True),  # 臺 / 台
-        ("ROE", "use a PROBE", False),  # inside another Latin word
+        ("CT", "安排 CTA 檢查", False),  # inside another Latin word
         ("15", "150 毫克", False),  # inside another number
         ("甲狀腺", "副甲狀腺", True),  # Han characters have no word boundary
         ("胃鏡", "安排大腸鏡檢查", False),

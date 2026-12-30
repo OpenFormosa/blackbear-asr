@@ -69,7 +69,7 @@ python scripts/evaluate_hotwords.py \
 
 比對規則與 [`scripts/hotword_report.py`](../../scripts/hotword_report.py) 相同（都用 `count()`）：
 簡繁、全半形、大小寫、「臺／台」的差異不影響比對；英文或數字開頭、結尾的詞要有字界，
-例如 `ROE` 不算進 `PROBE`。中文沒有字界，所以「甲狀腺」會算進「副甲狀腺」。
+例如 `CT` 不算進 `CTA`。中文沒有字界，所以「甲狀腺」會算進「副甲狀腺」。
 每個詞只看有沒有寫出，不計次數；要抓「說一次、寫兩次」，請用
 [`hotword_report.py`](../../examples/hotword_report/README.md)。
 
