@@ -164,6 +164,7 @@ done: 158 steps in 392s; best dev error rate 4.03% (before fine-tuning 4.72%), m
 |---|---|---:|---:|---|
 | `acoustic`（預設） | 聲學編碼器、橋接層、聲學頭；語言模型凍結 | 2.3 億 | 14.8 GB（`--max-batch-seconds 60` 時 11.0 GB） | 新口音、新麥克風、噪音 |
 | `all` | 再加上語言模型全部權重 | 13.5 億 | 27.6 GB | 新的用詞、新的輸出格式 |
+| `lora` | 只訓練加在線性層旁邊的小矩陣（LoRA），原本的權重全部凍結 | 1,885 萬（預設設定） | 尚未實測 | 想要很小的輸出檔、同一個模型配多組微調 |
 
 - 記憶體是用 Common Voice（每段多為 3 到 6 秒）測的。你的錄音越長，峰值會略高一些。
 - 為什麼預設只訓練聲學部分：模型的弱點主要在「聽」（噪音、口音），不在「寫」。凍結語言模型也比較不會忘記原本的能力，例如加標點、照指令回答。
@@ -189,9 +190,42 @@ done: 158 steps in 392s; best dev error rate 4.03% (before fine-tuning 4.72%), m
 
 預設學習率就是原本最後幾輪訓練用的值，學習率會先暖身 3%，再逐步降到 10%。
 
+### 用 LoRA 微調
+
+```bash
+python scripts/finetune.py --model OpenFormosa/blackbear-asr \
+    --train data/train.jsonl --dev data/dev.jsonl --out runs/my-lora \
+    --train-part lora --lora-rank 16 --lora-alpha 32 --epochs 2 --eval-every 100
+```
+
+輸出資料夾只有兩個檔：`lora.safetensors`（預設設定約 75 MB）和 `lora_config.json`。後者記著基礎模型的位置，載入時程式會讀基礎模型，再把 LoRA 加進權重，所以轉寫速度和原模型一樣。`transcribe.py` 和 `evaluate.py` 直接給這個資料夾就能用：
+
+```bash
+python scripts/transcribe.py --model runs/my-lora test.wav
+python scripts/evaluate.py --model runs/my-lora --manifest data/dev.jsonl
+```
+
+| 參數 | 預設 | 說明 |
+|---|---|---|
+| `--lora-rank` | 16 | 小矩陣的大小。越大能學的越多，參數量等比例增加 |
+| `--lora-alpha` | 32 | 更新量會乘上 alpha ÷ rank |
+| `--lora-targets` | `encoder,bridge,lm-attention,lm-mlp` | 要套用的層，用逗號分開：聲學編碼器、橋接層、語言模型的注意力、語言模型的 MLP。只想適應口音或麥克風，可以先試 `encoder,bridge` |
+| `--lora-dropout` | 0.05 | 只在訓練時作用 |
+| `--lr-lora` | 1e-4 | 常見的起始值，還沒有在這個模型上調過 |
+
+- 語言模型的 Mamba 層和 CTC 頭不套用 LoRA。
+- 記憶體用量和錯誤率還沒有 GPU 實測。省下的主要是梯度和優化器狀態；聲音越長、批次越大，中間結果占的記憶體不會因為 LoRA 變少。
+- 基礎模型是本機資料夾時，`lora_config.json` 會記下它的絕對路徑。搬動基礎模型或分享 LoRA 之前，請改 `base_model` 這一欄。
+
+需要完整的模型資料夾時（不想另外帶基礎模型、要在 Mac 上用 `--decoder mlx`，或要從這一版繼續微調），先合併：
+
+```bash
+python scripts/merge_lora.py runs/my-lora --out runs/my-lora-merged
+```
+
 ## 5. 使用微調後的模型
 
-輸出資料夾的格式和正式版相同，用法完全一樣：
+輸出資料夾的格式和正式版相同（LoRA 的輸出見上一節），用法完全一樣：
 
 ```python
 from blackbear_ice.api import BlackBearASR
@@ -233,7 +267,7 @@ python scripts/transcribe.py --model runs/my-blackbear-asr silence.wav
 - **錯誤率完全不降**：先確認逐字稿和錄音對得上，再確認 `language` 填對。也可以打開 `evaluate.py --out` 寫出的檔，逐句看錯在哪裡。
 - **開發集分數先降後升**：過度擬合。程式已經自動保留最好的那一版；下次可以少跑幾個 epoch。
 - **想用多張 GPU**：這支腳本只用一張 GPU。多張 GPU 訓練請參考原始訓練程式 `src/blackbear_ice/training/twtrain.py`。
-- **想用 LoRA 省記憶體**：LoRA 的程式在 `src/blackbear_ice/training/lora.py`，還沒接進微調腳本。歡迎一起完成，見 [issue #6](https://github.com/OpenFormosa/blackbear-asr/issues/6)。
+- **想用 LoRA**：加 `--train-part lora`，見[第 4 節](#用-lora-微調)。
 - **想分享微調好的模型**：模型以 Apache 2.0 授權，可以上傳到 Hugging Face。請在模型卡寫清楚用了什麼資料，並確認你有權分享。
 
 ## 沒有合適的 GPU？

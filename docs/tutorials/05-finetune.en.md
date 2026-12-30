@@ -141,6 +141,7 @@ The loss is the same as in the last training stage: language-model cross-entropy
 |---|---|---:|---:|---|
 | `acoustic` (default) | encoder, bridge, acoustic heads; language model frozen | 230 M | 14.8 GB (11.0 GB with `--max-batch-seconds 60`) | new accent, microphone, noise |
 | `all` | plus every language-model weight | 1.35 B | 27.6 GB | new vocabulary, new output format |
+| `lora` | small matrices next to the linear layers (LoRA); every original weight frozen | 18.8 M (default settings) | not measured yet | a very small output, several fine-tunings of one model |
 
 Memory was measured on Common Voice (mostly 3 to 6 s clips); longer clips need somewhat more.
 Why acoustic by default: the model's weak point is listening (noise, accents), not writing, and a frozen language model keeps what it already does well (punctuation, following instructions). In acoustic mode the language-model file is copied unchanged.
@@ -158,9 +159,42 @@ Why acoustic by default: the model's weak point is listening (noise, accents), n
 
 The default learning rates are those of the last training rounds; they warm up over the first 3% of steps and then decay to 10%.
 
+### Fine-tune with LoRA
+
+```bash
+python scripts/finetune.py --model OpenFormosa/blackbear-asr \
+    --train data/train.jsonl --dev data/dev.jsonl --out runs/my-lora \
+    --train-part lora --lora-rank 16 --lora-alpha 32 --epochs 2 --eval-every 100
+```
+
+The output folder holds two files: `lora.safetensors` (about 75 MB with the default settings) and `lora_config.json`, which names the base model. Loading reads the base model and adds the LoRA update to its weights, so transcription is as fast as before. `transcribe.py` and `evaluate.py` take this folder directly:
+
+```bash
+python scripts/transcribe.py --model runs/my-lora test.wav
+python scripts/evaluate.py --model runs/my-lora --manifest data/dev.jsonl
+```
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `--lora-rank` | 16 | size of the matrices; a larger rank can learn more and has proportionally more parameters |
+| `--lora-alpha` | 32 | the update is multiplied by alpha / rank |
+| `--lora-targets` | `encoder,bridge,lm-attention,lm-mlp` | comma separated layers: acoustic encoder, bridge, attention and MLP of the language model. For an accent or a microphone, try `encoder,bridge` first |
+| `--lora-dropout` | 0.05 | used in training only |
+| `--lr-lora` | 1e-4 | a common starting value, not tuned on this model yet |
+
+- The Mamba layers of the language model and the CTC heads get no LoRA.
+- GPU memory and error rates have not been measured yet. LoRA saves gradients and optimizer state; the activations of long clips and large batches take as much memory as before.
+- When the base model is a local folder, `lora_config.json` stores its absolute path. Edit `base_model` before you move the base model or share the LoRA folder.
+
+Merge when you need a full model folder (no separate base model, `--decoder mlx` on a Mac, or further fine-tuning from this version):
+
+```bash
+python scripts/merge_lora.py runs/my-lora --out runs/my-lora-merged
+```
+
 ## 5. Use the fine-tuned model
 
-The output folder has the release layout:
+The output folder has the release layout (for LoRA, see the previous section):
 
 ```python
 from blackbear_ice.api import BlackBearASR
@@ -194,7 +228,7 @@ If general data gets much worse: fewer epochs, lower learning rates, or mix some
 - **The error rate does not move**: check that transcripts match the audio and `language` is right; read the `evaluate.py --out` file clip by clip.
 - **The development score falls, then rises**: over-fitting. The best version is already kept; train fewer epochs next time.
 - **Several GPUs**: this script uses one. See `src/blackbear_ice/training/twtrain.py` for multi-GPU training.
-- **LoRA**: the code is in `src/blackbear_ice/training/lora.py` but not yet wired into this script. Help is welcome: [issue #6](https://github.com/OpenFormosa/blackbear-asr/issues/6).
+- **LoRA**: add `--train-part lora`, see [section 4](#fine-tune-with-lora).
 - **Sharing your model**: the model is Apache 2.0, so you may upload a fine-tuned version to Hugging Face. Describe the data you used in the model card and make sure you may share it.
 
 ## No suitable GPU?
