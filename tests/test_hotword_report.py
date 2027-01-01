@@ -18,7 +18,7 @@ def test_normalize_width_script_case_and_variants():
 
 def test_count_respects_latin_and_digit_boundaries():
     assert count('ROE 和 roe', 'ROE') == 2
-    assert count('PROBE', 'ROE') == 0 and count('PROBE', 'ROB') == 0
+    assert count('CTA', 'CT') == 0 and count('PROBE', 'ROB') == 0
     assert count('iPhone 150', 'iPhone 15') == 0 and count('iPhone 15。', 'iPhone 15') == 1
     assert count('Q&A 時間', 'QA') == 0
     assert count('胃鏡檢查', '胃鏡') == 1           # Han characters have no word boundary
