@@ -22,6 +22,7 @@ from blackbear_ice.api import BlackBearASR, LANGUAGE_TASK   # noqa: E402
 
 
 def main():
+    sys.stdout.reconfigure(encoding='utf-8')   # redirected output otherwise uses the locale encoding (cp950 on Windows in Taiwan)
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('audio', nargs='+'); ap.add_argument('--model', default='OpenFormosa/blackbear-asr', help='release folder or Hugging Face repo id')
     ap.add_argument('--language', default='zh', choices=sorted(LANGUAGE_TASK)); ap.add_argument('--hotwords', help='comma separated')
