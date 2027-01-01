@@ -66,12 +66,13 @@ On 100 recordings from the Common Voice zh-TW development set:
 
 Live captions have a higher error rate because the model has to start writing before the speaker finishes the sentence.
 
-**Processing cost:** Each 640-millisecond chunk is encoded once. Because the acoustic encoder doesn't look ahead, it can reuse its earlier state and process only the newly arrived audio (#22). The model also continues the provisional output from the committed text, generating only the part that hasn't been committed. Encoding time per update therefore doesn't grow with the recording length. The decoder still reads all the audio, but its processing time grows much more slowly because it doesn't have to rewrite the entire transcript at each update.
+**Processing cost:** Each 640-millisecond chunk is encoded once. Because the acoustic encoder doesn't look ahead, it can reuse its earlier state and process only the newly arrived audio (#22). The model also continues the provisional output from the committed text, generating only the part that hasn't been committed. Encoding time per update therefore doesn't grow with the recording length. The decoder also keeps its state over the audio it has already read (#35): each update reads only the new audio, then writes the provisional output on a throwaway branch of that state. What still grows is mainly the committed text, which is read again after the audio at every update.
 
 - Run `python scripts/bench_stream.py lecture.wav` to measure the time per update on your own machine and compare it with the previous approach.
 - `stream(..., incremental=False)` restores the previous approach: at each update, it re-encodes all the audio so far and rewrites the entire provisional result from scratch.
+- `stream(..., decoder_cache=False)` turns off only the decoder cache, so the decoder reads all the audio again at each update.
 - The error rates and delay in the table above were measured with the previous approach.
-- `encoder="mlx"` (Apple Silicon) currently still uses the previous approach.
+- `encoder="mlx"` (Apple Silicon) currently still uses the previous approach. `decoder="mlx"` has no decoder cache yet and reads all the audio again at each update.
 - A GPU makes real-time captions easier to achieve; CPUs usually can't keep up.
 
 **Very short recordings:** For clips only one or two seconds long, the provisional caption may contain spurious English before the model has heard much speech. When `language` is `zh`, `nan`, or `hak`, `stream()` treats provisional output with no Han characters as empty, so it can't be committed. Sentences that mix in English aren't affected as long as they contain Han characters.

@@ -179,14 +179,23 @@ class _IncrementalEncoder:
         self.state = self.encoder.initial_state(SAMPLE_RATE); self.parts = []
 
     @torch.no_grad()
-    def push(self, wave: np.ndarray, final: bool = False) -> torch.Tensor:
-        """int16 16 kHz samples that follow the previous push -> audio embeddings of everything pushed so far, [1, n, lm_dim]"""
+    def feed(self, wave: np.ndarray, final: bool = False) -> torch.Tensor:
+        """int16 16 kHz samples that follow the previous call -> the audio embeddings they add, [1, n, lm_dim]"""
         x = torch.from_numpy(np.asarray(wave, dtype=np.int16)).to(self.device).float() / 32768.
-        for chunk in self.encoder.encode_chunk(x, self.state, self.instruction, final):
-            if chunk.h12.values.shape[1]: self.parts.append(self.bridge.layers(chunk.h12.values) * self.bridge.scale)
-        if not self.parts: return torch.zeros(1, 0, self.bridge.layers[-1].out_features, device=self.out_device)
+        new = [self.bridge.layers(chunk.h12.values) * self.bridge.scale
+               for chunk in self.encoder.encode_chunk(x, self.state, self.instruction, final) if chunk.h12.values.shape[1]]
+        self.parts += new
+        return self._join(new)
+
+    def push(self, wave: np.ndarray, final: bool = False) -> torch.Tensor:
+        """feed(), but returns the audio embeddings of everything so far"""
+        self.feed(wave, final)
         if len(self.parts) > 1: self.parts = [torch.cat(self.parts, 1)]
-        return self.parts[0].to(self.out_device)
+        return self._join(self.parts)
+
+    def _join(self, parts: list) -> torch.Tensor:
+        if not parts: return torch.zeros(1, 0, self.bridge.layers[-1].out_features, device=self.out_device)
+        return (parts[0] if len(parts) == 1 else torch.cat(parts, 1)).to(self.out_device)
 
 
 class BlackBearASR:
@@ -264,15 +273,16 @@ class BlackBearASR:
             return core.bridge.layers(out['h12'][:, :int(out['n12'][0])]) * core.bridge.scale
 
     @torch.no_grad()
-    def _decode(self, audio, instruction: str, max_new_tokens: int = 448, loop_guard: bool = True, answer: str = '') -> str:
-        """answer: text the reply is forced to start with (stream() passes the committed text, so only the rest is generated)"""
+    def _decode(self, audio, instruction: str, max_new_tokens: int = 448, loop_guard: bool = True, answer: str = '', cache=None) -> str:
+        """answer: text the reply is forced to start with (stream() passes the committed text, so only the rest is generated)
+        cache: decoder state that already holds the instruction and the audio (stream_decoder.py); audio is not read then"""
         from .training.twtrain import loops
         if self.mlx_lm is not None: return self._decode_mlx(audio, instruction, max_new_tokens, loop_guard, answer)
         core = self.core; lm, tok = core.ice.barbet, core.ice.tokenizer; emb = lm.model.embed_tokens; dev = emb.weight.device
         with torch.autocast(device_type=self.device.type, dtype=torch.bfloat16, enabled=self.device.type == 'cuda'):
             pre = emb(torch.tensor([core.prefix(instruction)], device=dev))
             suf = emb(torch.tensor([core.suffix + tok.encode(answer, add_special_tokens=False)], device=dev))
-            values = torch.cat([pre, audio.to(pre.dtype), suf], 1); cache = None; ids = []
+            values = suf if cache is not None else torch.cat([pre, audio.to(pre.dtype), suf], 1); ids = []
             for _ in range(max_new_tokens):
                 res = lm.model(inputs_embeds=values, past_key_values=cache, use_cache=True, return_dict=True)
                 logits = lm.lm_head(res.last_hidden_state[:, -1]).float(); logits[:, len(tok):] = -torch.inf
@@ -399,25 +409,33 @@ class BlackBearASR:
         return self._cpu_stream
 
     def stream(self, audio, sample_rate: int | None = None, language: str = 'zh', chunks: Iterable[np.ndarray] | None = None,
-               incremental: bool = True) -> Iterator[dict]:
+               incremental: bool = True, decoder_cache: bool = True) -> Iterator[dict]:
         """Live captions.  Feed a whole recording (it is replayed chunk by chunk) or an iterator of int16 16 kHz chunks of any size.
         After every 640 ms the model writes a partial transcript; text that two consecutive partials agree on is committed and never
         revised while audio keeps coming (local agreement).  When the input ends, the whole recording is transcribed once more and that
         offline transcript is the final result; it can differ slightly from the committed text (punctuation, a corrected word).
         Yields {'committed', 'partial', 'final'}; 'final' is set only on the last event.
         Cost (#22): each 640 ms of audio is encoded once (the encoder is chunk-causal and keeps its state), and each partial starts from
-        the committed text up to its last punctuation mark, so only the rest is generated; the time of a step no longer grows with the recording.
+        the committed text up to its last punctuation mark, so only the rest is generated.
+        Barbet also keeps its state over the audio it has read (#35), so a step reads only the new audio; what still grows is mainly the
+        committed text, read again after the audio at every step.  decoder_cache=False reads all audio again at every step (the behaviour before
+        #35); decoder='mlx' always works that way.
         incremental=False re-encodes all audio so far at every step and rewrites the whole partial (the behaviour before #22);
         encoder='mlx' always works that way."""
         task = LANGUAGE_TASK[language]; step = int(CHUNK_SECONDS * SAMPLE_RATE)
         if chunks is None:
             wave = load_audio(audio, sample_rate); chunks = (wave[i:i + step] for i in range(0, len(wave), step))
         inc = _IncrementalEncoder(self.core, task, self.device, self._stream_modules()) if incremental and self.mlx_encoder is None else None
+        from .stream_decoder import StreamDecoder
+        dec = StreamDecoder(self, STREAM) if inc is not None and decoder_cache and self.mlx_lm is None else None
         buf = np.zeros(0, dtype=np.int16); done = 0; committed = prev = ''
         for c in chunks:
             buf = np.concatenate([buf, np.asarray(c, dtype=np.int16)])
             while len(buf) - done >= step:
-                if inc is not None:
+                if dec is not None:
+                    dec.feed(inc.feed(buf[done:done + step])); buf = buf[done + step:]; done = 0
+                    part = dec.partial(160, answer=_forced_start(committed))
+                elif inc is not None:
                     emb = inc.push(buf[done:done + step]); buf = buf[done + step:]; done = 0
                     part = self._decode(emb, STREAM, 160, answer=_forced_start(committed))
                 else:
@@ -427,6 +445,7 @@ class BlackBearASR:
                 committed = _extend_committed(committed, prev, part)
                 prev = part
                 yield {'committed': committed, 'partial': part, 'final': None}
+        dec = None      # frees the decoder state: the final transcript has its own instruction and reads everything again
         if inc is not None:
             emb = inc.push(buf, final=True)
             full = self._decode(emb, TRANSCRIBE[task]) if inc.state.frontend.seen_samples else NO_SPEECH

@@ -41,7 +41,7 @@ def test_final_flush_equals_offline_encoding():
 def test_stream_decodes_from_the_committed_text():
     core, *_ = fake_core()
     asr = BlackBearASR.__new__(BlackBearASR)
-    asr.core, asr.device, asr.mlx_encoder = core, torch.device('cpu'), None
+    asr.core, asr.device, asr.mlx_encoder, asr.mlx_lm = core, torch.device('cpu'), None, None
     partials = iter(['今天', '今天天氣，', '今天天氣，很好', '今天天氣，很好我們', '今天天氣，很好我們去'])
     seen = []
 
@@ -50,7 +50,7 @@ def test_stream_decodes_from_the_committed_text():
         return next(partials, '今天天氣很好，我們走。')
 
     asr._decode = decode
-    events = list(asr.stream(speech_like(5 * CHUNK_SECONDS + .2), sample_rate=SAMPLE_RATE))
+    events = list(asr.stream(speech_like(5 * CHUNK_SECONDS + .2), sample_rate=SAMPLE_RATE, decoder_cache=False))
     assert [n for n, _ in seen[:5]] == [8, 16, 24, 32, 40]           # 12.5 Hz embeddings of all audio so far, one step at a time
     assert [a for _, a in seen[:5]] == ['', '', '', '', '今天天氣，']   # forced start: committed text up to its last punctuation mark
     assert seen[-1] == (seen[-1][0], '') and seen[-1][0] > 40     # the final transcript reads everything, nothing forced
