@@ -59,6 +59,7 @@ def main():
     ap.add_argument('--check', metavar='HOTWORDS_JSON', help='only check a hotword file and exit (status 1 on problems)')
     ap.add_argument('--markdown', help='also write the report as Markdown'); ap.add_argument('--json', help='also write it as JSON')
     a = ap.parse_args()
+    sys.stdout.reconfigure(encoding='utf-8')   # redirected output otherwise uses the locale encoding (cp950 on Windows in Taiwan)
 
     if a.check:
         data = json.load(open(a.check, encoding='utf-8'))

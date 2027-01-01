@@ -17,7 +17,7 @@ def validate_record(r):
     return r
 
 def read_manifest(path,verify_audio=True):
-    rows=[validate_record(json.loads(x)) for x in Path(path).read_text().splitlines() if x.strip()]
+    rows=[validate_record(json.loads(x)) for x in Path(path).read_text(encoding='utf-8').splitlines() if x.strip()]
     groups={};hashes={};ids=set()
     for r in rows:
         if r['id'] in ids:raise ValueError('duplicate example id')
