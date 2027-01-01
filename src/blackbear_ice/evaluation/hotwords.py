@@ -7,7 +7,7 @@ Matching (both texts and every listed word go through `normalize()`):
   3. '臺' is written '台' (both are standard in Taiwan; s2tw keeps them apart).
   4. Lower case, and runs of white space become one space.
 A listed word is counted every time it occurs, without overlap.  A Latin letter or digit at either end of the word must not
-touch another Latin letter or digit in the text: 'ROE' is not counted inside 'PROBE', '15' is not counted inside '150'.
+touch another Latin letter or digit in the text: 'CT' is not counted inside 'CTA', '15' is not counted inside '150'.
 Han characters have no word boundary, so '胃鏡' is counted inside '胃鏡檢查' (`check_hotwords` warns about such pairs).
 
 Counting is per segment and per listed word:

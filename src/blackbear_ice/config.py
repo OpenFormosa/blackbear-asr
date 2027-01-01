@@ -37,7 +37,7 @@ class ICEConfig:
         if self.lm_audio_rate not in (12.5, 6.25): raise ValueError('unregistered audio rate')
 
     @classmethod
-    def load(cls, path): return cls(**yaml.safe_load(Path(path).read_text()))
+    def load(cls, path): return cls(**yaml.safe_load(Path(path).read_text(encoding='utf-8')))
     def save(self, path): Path(path).write_text(yaml.safe_dump(asdict(self), sort_keys=False))
     @classmethod
     def tiny(cls, **kwargs):

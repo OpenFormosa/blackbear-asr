@@ -1,4 +1,4 @@
-import json, subprocess, sys
+import json, os, subprocess, sys
 from pathlib import Path
 
 import pytest
@@ -18,7 +18,7 @@ def test_normalize_width_script_case_and_variants():
 
 def test_count_respects_latin_and_digit_boundaries():
     assert count('ROE 和 roe', 'ROE') == 2
-    assert count('PROBE', 'ROE') == 0 and count('PROBE', 'ROB') == 0
+    assert count('CTA', 'CT') == 0 and count('PROBE', 'ROB') == 0
     assert count('iPhone 150', 'iPhone 15') == 0 and count('iPhone 15。', 'iPhone 15') == 1
     assert count('Q&A 時間', 'QA') == 0
     assert count('胃鏡檢查', '胃鏡') == 1           # Han characters have no word boundary
@@ -91,7 +91,14 @@ def test_cli_on_the_example(tmp_path):
 def test_cli_check(tmp_path):
     bad = tmp_path / 'bad.json'; bad.write_text(json.dumps({'s1': ['胃鏡', '胃鏡檢查']}, ensure_ascii=False), encoding='utf-8')
     script = str(ROOT / 'scripts' / 'hotword_report.py')
-    ok = subprocess.run([sys.executable, script, '--check', str(EXAMPLE / 'hotwords.json')], capture_output=True, text=True)
+    ok = subprocess.run([sys.executable, script, '--check', str(EXAMPLE / 'hotwords.json')], capture_output=True, text=True, encoding='utf-8')
     assert ok.returncode == 0
     no = subprocess.run([sys.executable, script, '--check', str(bad)], capture_output=True, text=True, encoding='utf-8')
     assert no.returncode == 1 and 's1:' in no.stdout
+
+
+def test_cli_check_prints_words_the_locale_cannot_encode(tmp_path):
+    bad = tmp_path / 'bad.json'; bad.write_text(json.dumps({'s1': ['胃镜', '胃镜检查']}, ensure_ascii=False), encoding='utf-8')
+    run = subprocess.run([sys.executable, str(ROOT / 'scripts' / 'hotword_report.py'), '--check', str(bad)], capture_output=True,
+                         text=True, encoding='utf-8', env={**os.environ, 'PYTHONIOENCODING': 'cp950'})   # as on Windows in Taiwan
+    assert run.returncode == 1 and '胃镜' in run.stdout, run.stderr

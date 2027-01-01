@@ -34,7 +34,7 @@ python scripts/hotword_report.py --check examples/hotword_report/hotwords.json
 ## 比對規則
 
 兩邊都先做 NFKC（全形轉半形）、簡轉繁（OpenCC s2tw）、「臺」視同「台」、英文不分大小寫。
-英文或數字開頭／結尾的詞要有字界：`ROE` 不會算進 `PROBE`、`15` 不會算進 `150`、`QA` 不會算進 `Q&A`。
+英文或數字開頭／結尾的詞要有字界：`CT` 不會算進 `CTA`、`15` 不會算進 `150`、`QA` 不會算進 `Q&A`。
 中文沒有字界，所以 `胃鏡` 會算進 `胃鏡檢查`；`--check` 會提醒這種一個詞包含另一個詞的清單。
 
 ## 沒有標準答案時

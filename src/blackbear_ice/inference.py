@@ -40,9 +40,10 @@ class LocalInference:
         return TranscriptResult(text,warnings=['Tiny CTC engineering checkpoint; no general ASR quality claim.'],backend='ctc_engineering_probe')
 
 def cli():
-    import argparse
+    import argparse,sys
     from .serialization import Serializer
     p=argparse.ArgumentParser();p.add_argument('--export',required=True);p.add_argument('--audio',required=True);p.add_argument('--backend',choices=['ctc','barbet'],default='ctc');p.add_argument('--format',choices=['plain','json','srt','vtt'],default='json');p.add_argument('--channel',type=int);p.add_argument('--max-new-tokens',type=int,default=32);p.add_argument('--output');a=p.parse_args()
     torch.set_num_threads(2);api=LocalInference(a.export);r=api.transcribe(a.audio,backend=a.backend,channel=a.channel,max_new_tokens=a.max_new_tokens);s=Serializer.serialize(r,a.format)
-    if a.output:Path(a.output).write_text(s)
+    if a.output:Path(a.output).write_text(s,encoding='utf-8')
+    sys.stdout.reconfigure(encoding='utf-8')  # redirected output otherwise uses the locale encoding (cp950 on Windows in Taiwan)
     print(s)
